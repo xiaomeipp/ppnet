@@ -94,18 +94,23 @@ ppnet on
 # 查看当前状态、拦截统计、以及最近被拦截的域名（排查页面资源依赖非常方便）
 ppnet status
 
-# 动态添加 / 移除白名单（开启状态下自动热重载生效）
+# 动态添加白名单（如果 ppnet 当前为 ON，自动重载立即生效）
 ppnet add https://docs.python.org "*.pypi.org"
-ppnet remove docs.python.org
+
+# 列出当前白名单规则（带序号）
+ppnet list
+
+# 按域名或 list 序号移除白名单（支持单个/多个/范围，ON 状态下自动重载）
+ppnet rm docs.python.org
+ppnet rm 2
+ppnet rm 1 3
+ppnet rm 2-4
 
 # 手动编辑 ~/.ppnet/config.yml 后热重载
 ppnet reload
 
 # 测试某网址/域名/IP 是否会被放行
 ppnet test https://api.github.com https://www.baidu.com
-
-# 列出当前白名单规则
-ppnet list
 
 # 查看守护进程日志
 ppnet logs -n 50

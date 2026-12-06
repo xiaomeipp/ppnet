@@ -892,7 +892,7 @@ pub fn add_entries_to_config(path: &Path, entries: &[String]) -> Result<Vec<Stri
     let content = fs::read_to_string(path)
         .map_err(|e| format!("读取配置失败 {}: {}", path.display(), e))?;
     let existing = Config::parse_yaml(&content)?;
-    let existing_keys: HashSet<String> = existing
+    let mut existing_keys: HashSet<String> = existing
         .rules
         .iter()
         .map(|r| format!("{}:{}", r.kind_label(), r.normalized_display()))
@@ -902,7 +902,7 @@ pub fn add_entries_to_config(path: &Path, entries: &[String]) -> Result<Vec<Stri
     for entry in entries {
         let rule = parse_whitelist_entry(entry)?;
         let key = format!("{}:{}", rule.kind_label(), rule.normalized_display());
-        if !existing_keys.contains(&key) {
+        if existing_keys.insert(key) {
             to_add.push(entry.trim().to_string());
         }
     }
@@ -980,12 +980,33 @@ pub fn add_entries_to_config(path: &Path, entries: &[String]) -> Result<Vec<Stri
 pub fn remove_entries_from_config(path: &Path, entries: &[String]) -> Result<Vec<String>, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("读取配置失败 {}: {}", path.display(), e))?;
+    let existing = Config::parse_yaml(&content)?;
 
     let mut target_keys = HashSet::new();
     let mut target_raws = HashSet::new();
     for entry in entries {
-        target_raws.insert(entry.trim().to_ascii_lowercase());
-        if let Ok(rule) = parse_whitelist_entry(entry) {
+        let trimmed = entry.trim();
+        if let Some(indices) = parse_index_selector(trimmed)? {
+            if existing.rules.is_empty() {
+                return Err("当前白名单为空，无法按序号删除".to_string());
+            }
+            for idx in indices {
+                if idx == 0 || idx > existing.rules.len() {
+                    return Err(format!(
+                        "序号 {} 超出白名单范围 (当前共 {} 条，请先运行 `ppnet list` 查看序号)",
+                        idx,
+                        existing.rules.len()
+                    ));
+                }
+                let rule = &existing.rules[idx - 1];
+                target_raws.insert(rule.raw().to_ascii_lowercase());
+                target_keys.insert(format!("{}:{}", rule.kind_label(), rule.normalized_display()));
+            }
+            continue;
+        }
+
+        target_raws.insert(trimmed.to_ascii_lowercase());
+        if let Ok(rule) = parse_whitelist_entry(trimmed) {
             target_keys.insert(format!("{}:{}", rule.kind_label(), rule.normalized_display()));
         }
     }
@@ -1045,6 +1066,43 @@ pub fn remove_entries_from_config(path: &Path, entries: &[String]) -> Result<Vec
     }
 
     Ok(removed)
+}
+
+/// Parses 1-based index selectors like "3", "#3", or ranges like "2-4".
+/// Returns Ok(None) if the input is not an index selector (e.g. a domain/URL/IP).
+fn parse_index_selector(raw: &str) -> Result<Option<Vec<usize>>, String> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if s.is_empty() {
+        return Ok(None);
+    }
+
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        let n = s
+            .parse::<usize>()
+            .map_err(|_| format!("无效序号 '{}'", raw))?;
+        return Ok(Some(vec![n]));
+    }
+
+    if let Some((left, right)) = s.split_once('-') {
+        if !left.is_empty()
+            && !right.is_empty()
+            && left.chars().all(|c| c.is_ascii_digit())
+            && right.chars().all(|c| c.is_ascii_digit())
+        {
+            let start = left
+                .parse::<usize>()
+                .map_err(|_| format!("无效序号范围 '{}'", raw))?;
+            let end = right
+                .parse::<usize>()
+                .map_err(|_| format!("无效序号范围 '{}'", raw))?;
+            if start == 0 || end < start {
+                return Err(format!("无效序号范围 '{}'（起始序号需 >= 1 且 <= 结束序号）", raw));
+            }
+            return Ok(Some((start..=end).collect()));
+        }
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1143,6 +1201,23 @@ settings:
         let cfg2 = Config::load(&tmp).unwrap();
         assert!(cfg2.build_matcher().match_domain("openai.com").is_none());
         assert!(cfg2.build_matcher().match_domain("docs.anthropic.com").is_some());
+
+        // Remove by 1-based list index (and multiple indices + range)
+        let before_count = cfg2.rules.len();
+        let first_raw = cfg2.rules[0].raw().to_string();
+        let third_raw = cfg2.rules[2].raw().to_string();
+        let removed_by_idx =
+            remove_entries_from_config(&tmp, &["1".to_string(), "3".to_string()]).unwrap();
+        assert_eq!(removed_by_idx.len(), 2);
+        assert!(removed_by_idx.contains(&first_raw));
+        assert!(removed_by_idx.contains(&third_raw));
+
+        let cfg3 = Config::load(&tmp).unwrap();
+        assert_eq!(cfg3.rules.len(), before_count - 2);
+
+        // Out-of-range index should return an error
+        assert!(remove_entries_from_config(&tmp, &["99".to_string()]).is_err());
+        assert!(remove_entries_from_config(&tmp, &["0".to_string()]).is_err());
 
         let _ = fs::remove_file(&tmp);
     }

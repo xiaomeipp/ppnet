@@ -74,9 +74,9 @@ fn print_help() {
   off                                        关闭拦截并恢复原始网络
   reload  [--config <path>]                  热重载 ~/.ppnet/config.yml 白名单
   status                                     查看守护进程状态、拦截统计及最近被拦域名
-  list    [--config <path>]                  列出当前白名单规则与配置
-  add     <网址/域名/IP...> [--config <p>]   添加条目到白名单（开启状态下自动热重载）
-  remove  <网址/域名/IP...> [--config <p>]   从白名单移除条目（开启状态下自动热重载）
+  list    [--config <path>]                  列出当前白名单规则与序号
+  add     <网址/域名/IP...> [--config <p>]   添加条目到白名单（ppnet 为 ON 时自动重载生效）
+  rm      <网址/域名/序号...> [--config <p>] 按域名或列表序号移除白名单条目（别名 remove，ON 时自动重载）
   test    <网址/域名/IP...> [--config <p>]   测试指定网址/域名是否会被白名单放行
   init    [--config <path>] [--force]        初始化 ~/.ppnet/config.yml 默认配置模板
   logs    [-n <行数>] [-f]                   查看常驻守护进程日志 (/var/log/ppnet.log)
@@ -373,7 +373,10 @@ fn cmd_remove(args: &[String]) -> Result<(), String> {
     let sock_path = resolve_socket_path(args)?;
     let entries = positional_args(args, &["--config", "--socket"]);
     if entries.is_empty() {
-        return Err("请提供要移除的网址、域名或 IP，例如: ppnet remove github.com".to_string());
+        return Err(
+            "请提供要移除的网址、域名、IP 或 `ppnet list` 序号，例如: ppnet rm github.com 或 ppnet rm 2"
+                .to_string(),
+        );
     }
 
     let removed = config::remove_entries_from_config(&cfg_path, &entries)?;
@@ -391,18 +394,22 @@ fn auto_reload_if_active(sock_path: &Path, cfg_path: &Path) {
         return;
     }
     if let Ok(st_resp) = ipc::send_request(sock_path, &IpcRequest::Status) {
-        if st_resp.ok && st_resp.status.map(|s| s.active).unwrap_or(false) {
-            let abs_cfg = fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
-            match ipc::send_request(
-                sock_path,
-                &IpcRequest::Reload {
-                    config_path: Some(abs_cfg.to_string_lossy().to_string()),
-                    allow_empty: false,
-                },
-            ) {
-                Ok(r) if r.ok => println!("[AUTO-RELOAD] {}", r.message),
-                Ok(r) => eprintln!("[WARN] 自动热重载失败: {}", r.message),
-                Err(e) => eprintln!("[WARN] 自动热重载失败: {}", e),
+        if st_resp.ok {
+            if st_resp.status.map(|s| s.active).unwrap_or(false) {
+                let abs_cfg = fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
+                match ipc::send_request(
+                    sock_path,
+                    &IpcRequest::Reload {
+                        config_path: Some(abs_cfg.to_string_lossy().to_string()),
+                        allow_empty: false,
+                    },
+                ) {
+                    Ok(r) if r.ok => println!("[AUTO-RELOAD] 检测到 ppnet 为 ON 状态，{}", r.message),
+                    Ok(r) => eprintln!("[WARN] 检测到 ppnet 为 ON 状态，自动重载失败: {}", r.message),
+                    Err(e) => eprintln!("[WARN] 检测到 ppnet 为 ON 状态，自动重载失败: {}", e),
+                }
+            } else {
+                println!("（当前 ppnet 为 OFF 状态，变更将在下次 `ppnet on` 时生效）");
             }
         }
     }
