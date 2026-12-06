@@ -2,8 +2,7 @@ use crate::config::Config;
 use crate::dns_server::{DnsRuntimeConfig, DnsServer, OnAllowedIps};
 use crate::dns_wire::resolve_domain_direct;
 use crate::ipc::{DaemonStatus, IpcRequest, IpcResponse};
-use crate::macos_net;
-use crate::pf;
+use crate::platform;
 use crate::state::{DnsBackup, PersistedState};
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -104,18 +103,18 @@ impl DaemonController {
                     "[ppnet] 检测到上次异常退出遗留的活跃状态 (persist_on_boot={}, config={})",
                     st.persist_on_boot, st.config_path
                 );
-                // Always restore original DNS & clear stale PF rules first so state is clean
+                // Always restore original DNS & clear stale firewall rules first so state is clean
                 if !st.dns_backups.is_empty() {
-                    let warnings = macos_net::restore_all_dns(&st.dns_backups);
+                    let warnings = platform::net::restore_all_dns(&st.dns_backups);
                     for w in warnings {
                         eprintln!("[ppnet] WARN {}", w);
                     }
                 }
-                let _ = pf::flush_anchor();
+                let _ = platform::fw::flush();
                 if let Some(tok) = &st.pf_token {
-                    let _ = pf::release_pf_token(tok);
+                    let _ = platform::fw::release_token(tok);
                 }
-                macos_net::flush_dns_cache();
+                platform::net::flush_dns_cache();
                 let _ = PersistedState::clear(&self.opts.state_path);
 
                 if st.persist_on_boot && !st.config_path.is_empty() {
@@ -194,14 +193,14 @@ impl DaemonController {
             ));
         }
 
-        // 1. Detect upstream DNS BEFORE touching macOS DNS settings
-        let upstreams = macos_net::detect_upstream_dns(&cfg.settings.fallback_dns);
+        // 1. Detect upstream DNS BEFORE touching system DNS settings
+        let upstreams = platform::net::detect_upstream_dns(&cfg.settings.fallback_dns);
         if upstreams.is_empty() {
             return IpcResponse::err("未检测到任何可用的上游 DNS 服务器，请在 config.yml 中配置 fallback_dns");
         }
 
-        // 2. Snapshot current macOS network services DNS
-        let dns_backups = match macos_net::snapshot_all_dns() {
+        // 2. Snapshot current system DNS
+        let dns_backups = match platform::net::snapshot_all_dns() {
             Ok(b) => b,
             Err(e) => return IpcResponse::err(e),
         };
@@ -231,9 +230,9 @@ impl DaemonController {
                 }
             }
             if !newly_added.is_empty() {
-                if let Err(e) = pf::add_table_ips(pf::PF_TABLE_ALLOWED, &newly_added) {
+                if let Err(e) = platform::fw::add_allowed_ips(&newly_added) {
                     eprintln!(
-                        "[ppnet] WARN 动态放行 {} IP {:?} 到 PF 失败: {}",
+                        "[ppnet] WARN 动态放行 {} IP {:?} 到防火墙失败: {}",
                         domain, newly_added, e
                     );
                 } else {
@@ -260,13 +259,13 @@ impl DaemonController {
             Err(e) => return IpcResponse::err(e),
         };
 
-        // 5. Ensure PF anchor is wired into /etc/pf.conf, enable PF, and load rules + tables
-        if let Err(e) = pf::ensure_pf_conf_anchor() {
+        // 5. Ensure firewall is ready, enable it, and load rules + tables
+        if let Err(e) = platform::fw::ensure_ready() {
             dns_server.stop();
             return IpcResponse::err(e);
         }
 
-        let pf_token = match pf::enable_pf() {
+        let pf_token = match platform::fw::enable() {
             Ok(t) => t,
             Err(e) => {
                 dns_server.stop();
@@ -274,36 +273,25 @@ impl DaemonController {
             }
         };
 
-        let rollback_pf_and_dns = |dns_srv: &mut DnsServer, tok: &Option<String>, state_path: &Path| {
-            let _ = pf::flush_anchor();
+        let rollback_fw_and_dns = |dns_srv: &mut DnsServer, tok: &Option<String>, state_path: &Path| {
+            let _ = platform::fw::flush();
             if let Some(t) = tok {
-                let _ = pf::release_pf_token(t);
+                let _ = platform::fw::release_token(t);
             }
             dns_srv.stop();
             let _ = PersistedState::clear(state_path);
         };
 
-        if let Err(e) = pf::load_anchor_rules(&cfg.settings) {
-            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
-            return IpcResponse::err(e);
-        }
-
-        let upstream_strs: Vec<String> = upstreams.iter().map(|ip| ip.to_string()).collect();
-        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_DNS_UPSTREAM, &upstream_strs) {
-            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
-            return IpcResponse::err(e);
-        }
-
         let mut allowed_entries = cfg.static_ips_and_cidrs();
         for ip in &pre_resolved {
             allowed_entries.push(ip.to_string());
         }
-        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_ALLOWED, &allowed_entries) {
-            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+        if let Err(e) = platform::fw::apply_rules(&cfg.settings, &upstreams, &allowed_entries) {
+            rollback_fw_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
             return IpcResponse::err(e);
         }
 
-        // 6. Persist recovery state BEFORE modifying macOS system DNS
+        // 6. Persist recovery state BEFORE modifying system DNS
         let persisted = PersistedState {
             active: true,
             config_path: cfg_path.to_string_lossy().to_string(),
@@ -312,24 +300,24 @@ impl DaemonController {
             dns_backups: dns_backups.clone(),
         };
         if let Err(e) = persisted.save(&self.opts.state_path) {
-            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+            rollback_fw_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
             return IpcResponse::err(e);
         }
 
-        // 7. Switch macOS active network services' DNS to local DNS proxy IP
+        // 7. Switch active network services' DNS to local DNS proxy IP
         let local_dns_ip = cfg.settings.dns_listen.ip().to_string();
-        if let Err(e) = macos_net::switch_all_dns_to_local(&dns_backups, &local_dns_ip) {
-            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+        if let Err(e) = platform::net::switch_all_dns_to_local(&dns_backups, &local_dns_ip) {
+            rollback_fw_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
             return IpcResponse::err(e);
         }
 
-        // 8. Optionally flush existing PF states and flush macOS DNS cache
+        // 8. Optionally flush existing connection states and flush system DNS cache
         if cfg.settings.kill_existing_connections {
-            if let Err(e) = pf::flush_states() {
+            if let Err(e) = platform::fw::flush_states() {
                 eprintln!("[ppnet] WARN 清理旧连接状态失败: {}", e);
             }
         }
-        macos_net::flush_dns_cache();
+        platform::net::flush_dns_cache();
 
         // 9. Spawn periodic refresh thread for static domains
         let refresh_stop = Arc::new(AtomicBool::new(false));
@@ -427,21 +415,12 @@ impl DaemonController {
         let static_domains = cfg.static_domains();
         let pre_resolved = pre_resolve_domains(&static_domains, &new_upstreams);
 
-        if let Err(e) = pf::load_anchor_rules(&cfg.settings) {
-            return IpcResponse::err(format!("重载 PF 规则失败: {}", e));
-        }
-
-        let upstream_strs: Vec<String> = new_upstreams.iter().map(|ip| ip.to_string()).collect();
-        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_DNS_UPSTREAM, &upstream_strs) {
-            return IpcResponse::err(format!("更新 PF 上游 DNS 表失败: {}", e));
-        }
-
         let mut allowed_entries = cfg.static_ips_and_cidrs();
         for ip in &pre_resolved {
             allowed_entries.push(ip.to_string());
         }
-        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_ALLOWED, &allowed_entries) {
-            return IpcResponse::err(format!("更新 PF 白名单表失败: {}", e));
+        if let Err(e) = platform::fw::apply_rules(&cfg.settings, &new_upstreams, &allowed_entries) {
+            return IpcResponse::err(format!("重载防火墙规则失败: {}", e));
         }
 
         if let Ok(mut guard) = session.allowed_ips.lock() {
@@ -484,9 +463,9 @@ impl DaemonController {
         let _ = persisted.save(&self.opts.state_path);
 
         if session.config.settings.kill_existing_connections {
-            let _ = pf::flush_states();
+            let _ = platform::fw::flush_states();
         }
-        macos_net::flush_dns_cache();
+        platform::net::flush_dns_cache();
 
         eprintln!(
             "[ppnet] RELOAD: config={} rules=(domain:{}, wildcard:{}, ip/cidr:{})",
@@ -510,7 +489,7 @@ impl DaemonController {
             Some(s) => s,
             None => {
                 // Defensive cleanup in case stale state exists
-                let _ = pf::flush_anchor();
+                let _ = platform::fw::flush();
                 let _ = PersistedState::clear(&self.opts.state_path);
                 return IpcResponse::ok("ppnet 当前已是关闭状态，网络正常", Some(self.build_status()));
             }
@@ -518,19 +497,19 @@ impl DaemonController {
 
         session.stop_refresh_thread();
 
-        let mut warnings = macos_net::restore_all_dns(&session.dns_backups);
+        let mut warnings = platform::net::restore_all_dns(&session.dns_backups);
 
-        if let Err(e) = pf::flush_anchor() {
-            warnings.push(format!("清理 PF anchor 失败: {}", e));
+        if let Err(e) = platform::fw::flush() {
+            warnings.push(format!("清理防火墙规则失败: {}", e));
         }
         if let Some(ref token) = session.pf_token {
-            if let Err(e) = pf::release_pf_token(token) {
-                warnings.push(format!("释放 PF token 失败: {}", e));
+            if let Err(e) = platform::fw::release_token(token) {
+                warnings.push(format!("释放防火墙 token 失败: {}", e));
             }
         }
 
         session.dns_server.stop();
-        macos_net::flush_dns_cache();
+        platform::net::flush_dns_cache();
 
         if let Err(e) = PersistedState::clear(&self.opts.state_path) {
             warnings.push(e);
@@ -791,8 +770,8 @@ fn spawn_refresh_thread(
                     }
                 }
                 if !newly_added.is_empty() {
-                    if let Err(e) = pf::add_table_ips(pf::PF_TABLE_ALLOWED, &newly_added) {
-                        eprintln!("[ppnet] WARN 定时刷新 PF IP 失败: {}", e);
+                    if let Err(e) = platform::fw::add_allowed_ips(&newly_added) {
+                        eprintln!("[ppnet] WARN 定时刷新防火墙 IP 失败: {}", e);
                     }
                 }
             }

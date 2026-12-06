@@ -1,9 +1,10 @@
 use crate::config;
 use crate::daemon::{chown_path, current_euid};
-use crate::ipc::{self, IpcRequest, DEFAULT_SOCKET_PATH};
+use crate::ipc::{self, IpcRequest};
 use crate::macos_net;
 use crate::pf;
-use crate::state::{PersistedState, DEFAULT_STATE_PATH};
+use crate::platform::{DEFAULT_SOCKET_PATH, DEFAULT_STATE_PATH};
+use crate::state::PersistedState;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -67,7 +68,7 @@ fn run_id_cmd(args: &[&str]) -> Result<u32, String> {
         .map_err(|_| "解析 UID/GID 失败".to_string())
 }
 
-fn resolve_user_home(username: &str) -> Option<PathBuf> {
+pub fn resolve_user_home(username: &str) -> Option<PathBuf> {
     let out = Command::new("/usr/bin/dscl")
         .args([".", "-read", &format!("/Users/{}", username), "NFSHomeDirectory"])
         .output()
@@ -401,6 +402,30 @@ pub fn recover(force_dhcp: bool) -> Result<(), String> {
     let _ = pf::flush_anchor();
     macos_net::flush_dns_cache();
     println!("  [OK] 已清空 ppnet PF 防火墙规则并刷新系统 DNS 缓存");
+    Ok(())
+}
+
+pub fn show_logs(lines: &str, follow: bool) -> Result<(), String> {
+    let log_path = Path::new(LOG_FILE_PATH);
+    if !log_path.exists() {
+        return Err(format!(
+            "日志文件 {} 尚不存在（守护进程可能尚未安装）",
+            log_path.display()
+        ));
+    }
+    let mut cmd = Command::new("/usr/bin/tail");
+    cmd.args(["-n", lines]);
+    if follow {
+        cmd.arg("-f");
+    }
+    cmd.arg(log_path);
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("读取日志失败: {}", e))?;
+    if !status.success() {
+        return Err("tail 命令执行失败".to_string());
+    }
     Ok(())
 }
 

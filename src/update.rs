@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::daemon::current_euid;
-use crate::ipc::{self, IpcRequest, DEFAULT_SOCKET_PATH};
+use crate::ipc::{self, IpcRequest};
+use crate::platform::{self, DEFAULT_SOCKET_PATH};
 use crate::state::parse_json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -431,7 +432,7 @@ fn download_verify_and_install(
     fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("创建解压目录失败: {}", e))?;
 
-    let tar_out = Command::new("/usr/bin/tar")
+    let tar_out = Command::new("tar")
         .args([
             "-xzf",
             archive_path.to_str().unwrap_or(""),
@@ -453,9 +454,12 @@ fn download_verify_and_install(
     fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("设置新版可执行权限失败: {}", e))?;
 
-    let _ = Command::new("/usr/bin/xattr")
-        .args(["-d", "com.apple.quarantine", new_bin.to_str().unwrap_or("")])
-        .output();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine", new_bin.to_str().unwrap_or("")])
+            .output();
+    }
 
     println!("正在交由新版本执行系统安装与守护进程重启...\n");
     let status = Command::new(&new_bin)
@@ -479,7 +483,7 @@ fn curl_get_text(
     connect_timeout: u64,
     max_time: u64,
 ) -> Result<String, String> {
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = Command::new("curl");
     cmd.args([
         "-fsSL",
         "--connect-timeout",
@@ -516,7 +520,7 @@ fn curl_get_text_octet(
     connect_timeout: u64,
     max_time: u64,
 ) -> Result<String, String> {
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = Command::new("curl");
     cmd.args([
         "-fsSL",
         "--connect-timeout",
@@ -553,7 +557,7 @@ fn curl_download_file(
     use_api_octet: bool,
     proxy: Option<&str>,
 ) -> Result<(), String> {
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = Command::new("curl");
     cmd.args([
         "-fSL",
         "--connect-timeout",
@@ -640,10 +644,18 @@ fn find_ppnet_binary(dir: &Path) -> Option<PathBuf> {
 }
 
 fn compute_sha256(path: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
     let out = Command::new("/usr/bin/shasum")
         .args(["-a", "256", path.to_str().unwrap_or("")])
         .output()
         .map_err(|e| format!("执行 shasum 失败: {}", e))?;
+
+    #[cfg(target_os = "linux")]
+    let out = Command::new("sha256sum")
+        .arg(path.to_str().unwrap_or(""))
+        .output()
+        .map_err(|e| format!("执行 sha256sum 失败: {}", e))?;
+
     if !out.status.success() {
         return Err(format!(
             "计算 SHA256 失败: {}",
@@ -655,7 +667,7 @@ fn compute_sha256(path: &Path) -> Result<String, String> {
         .split_whitespace()
         .next()
         .map(|s| s.to_string())
-        .ok_or_else(|| "无法解析 shasum 输出".to_string())
+        .ok_or_else(|| "无法解析 SHA256 校验输出".to_string())
 }
 
 fn normalize_version(v: &str) -> &str {
@@ -672,10 +684,12 @@ fn normalize_tag(v: &str) -> String {
 }
 
 fn current_target_triple() -> Result<&'static str, String> {
-    match std::env::consts::ARCH {
-        "aarch64" => Ok("aarch64-apple-darwin"),
-        "x86_64" => Ok("x86_64-apple-darwin"),
-        other => Err(format!("不支持的 macOS 架构: {}", other)),
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
+        (os, arch) => Err(format!("不支持的操作系统/架构: {}/{}", os, arch)),
     }
 }
 
@@ -694,21 +708,9 @@ fn resolve_update_user(explicit: Option<&str>) -> Result<String, String> {
 }
 
 fn resolve_user_config_path(username: &str) -> PathBuf {
-    if let Ok(out) = Command::new("/usr/bin/dscl")
-        .args([".", "-read", &format!("/Users/{}", username), "NFSHomeDirectory"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some((_, home)) = text.split_once(':') {
-                let h = home.trim();
-                if !h.is_empty() {
-                    return PathBuf::from(h).join(".ppnet").join("config.yml");
-                }
-            }
-        }
-    }
-    PathBuf::from(format!("/Users/{}/.ppnet/config.yml", username))
+    platform::sys::resolve_user_home(username)
+        .join(".ppnet")
+        .join("config.yml")
 }
 
 #[cfg(test)]

@@ -1,36 +1,41 @@
 # ppnet
 
-macOS 常驻系统级网址白名单防火墙。
+macOS & Linux 常驻系统级网址白名单防火墙。
 
 开启 `ppnet on` 后，系统会严格依据 `~/.ppnet/config.yml` 中的白名单，**仅允许白名单内的网址 / 域名 / IP 联网访问，其余所有外网连接一概拦截**；执行 `ppnet off` 后立即恢复正常联网。
 
+## 支持平台
+
+- **macOS**（Apple Silicon `arm64` & Intel `x86_64`）：PF 内核防火墙 + `LaunchDaemon` + `networksetup`/`mDNSResponder`
+- **Linux**（`x86_64` & `aarch64` 静态 musl 二进制，通用兼容 **Ubuntu 20.04 / NOI Linux 2.0 / 22.04 / 24.04+** 等发行版）：`nftables` 优先 + `iptables`/`ip6tables` 自动回退 + `systemd` + `systemd-resolved`/`/etc/resolv.conf` 自动适配
+
 ## 工作原理
 
-`ppnet` 采用 **macOS PF 内核防火墙 + 本地 DNS 代理常驻守护进程 (`LaunchDaemon`)** 双层架构：
+`ppnet` 采用 **系统内核防火墙 + 本地 DNS 代理常驻守护进程** 双层架构：
 
-1. **常驻系统守护进程 (`com.ppnet.daemon`)**：
-   - 安装时注册为 macOS `LaunchDaemon`（以 `root` 运行），通过 `/var/run/ppnet/ppnet.sock`（仅当前用户与 root 可访问）接收命令。
+1. **常驻系统守护进程（macOS `LaunchDaemon` / Linux `systemd`）**：
+   - 安装时以 `root` 注册系统服务，通过受限权限 Unix Socket（macOS `/var/run/ppnet/ppnet.sock`，Linux `/run/ppnet/ppnet.sock`）接收命令。
    - **日常执行 `ppnet on` / `ppnet off` / `ppnet status` 无需 `sudo`**。
    - 关闭状态下（`OFF`）不占用 53 端口、不修改系统 DNS、不启用任何防火墙规则，对系统零干扰。
 2. **本地 DNS 代理 (`127.0.0.1:53` UDP + TCP)**：
-   - `ppnet on` 时接管系统 DNS 至 `127.0.0.1`，并拦截非白名单域名（返回 `NXDOMAIN` / `REFUSED`）。
-   - 对命中白名单的域名（支持 `*.github.com` 通配符与自动子域名），转发至原始上游 DNS，并在返回响应前**实时提取 A / AAAA / HTTPS(ipv4hint/ipv6hint) 记录中的 IP 动态加入 PF 白名单表**，完美兼容 CDN 动态 IP 与 CNAME 跳转。
-3. **PF 内核防火墙 (`anchor "ppnet"`)**：
-   - 仅放行本机回环 (`lo0`)、DHCP、可选局域网、root 守护进程到上游 DNS 的 53 端口以及 `<ppnet_allowed>` 表内的白名单 IP。
-   - **禁止非 root 进程直连外部 53 端口，且拦截一切未授权的外部 IP / 端口（包括浏览器 DoH、命令行工具、直连 IP、非 HTTP 协议）**。
+   - `ppnet on` 时接管系统 DNS 至 `127.0.0.1`（Linux 上与 `systemd-resolved` 的 `127.0.0.53:53` 不冲突），拦截非白名单域名（返回 `NXDOMAIN` / `REFUSED`）。
+   - 对命中白名单的域名（支持 `*.github.com` 通配符与自动子域名），转发至原始上游 DNS，并在返回响应前**实时提取 A / AAAA / HTTPS(ipv4hint/ipv6hint) 记录中的 IP 动态加入内核防火墙白名单集合**，兼容 CDN 动态 IP 与 CNAME 跳转。
+3. **内核防火墙（macOS PF `anchor "ppnet"` / Linux `nftables` `table inet ppnet` 或 `iptables` `PPNET_OUT`）**：
+   - 仅放行回环 (`lo`/`lo0`)、DHCP、可选局域网、root 守护进程到上游 DNS 的 53 端口以及白名单 IP/CIDR 集合。
+   - 与系统已有 `ufw`、`firewalld`、Docker 规则完全隔离，关闭时一键清空零残留。
 4. **崩溃与重启安全**：
-   - 修改系统 DNS 前会将每个网卡的原始 DNS 持久化至 `/Library/Application Support/ppnet/state.json`。
+   - 修改系统 DNS 前会将原始 DNS 配置持久化至状态文件（macOS `/Library/Application Support/ppnet/state.json`，Linux `/var/lib/ppnet/state.json`）。
    - 无论正常 `ppnet off`、进程退出还是异常断电重启，都能自动恢复原始网络配置，同时提供 `sudo ppnet recover` 一键紧急恢复。
 
 ## 安装与更新
 
-### 方式 A：一行命令安装（推荐，适用于任意 Mac，无需 Rust）
+### 方式 A：一行命令安装（推荐，适用于任意 macOS / Ubuntu Linux，无需 Rust）
 
-- **国内无代理 Mac（走镜像加速）**：
+- **国内无代理机器（走镜像加速）**：
   ```bash
   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo PPNET_MIRROR=https://ghfast.top sh
   ```
-- **可直连 GitHub 的 Mac**：
+- **可直连 GitHub 的机器**：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo sh
   ```

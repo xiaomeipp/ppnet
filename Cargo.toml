@@ -1,8 +1,8 @@
 [package]
 name = "ppnet"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
-description = "System-resident macOS domain whitelist network firewall (PF + local DNS proxy)"
+description = "System-resident macOS & Linux domain whitelist network firewall (PF/nftables/iptables + local DNS proxy)"
 
 [[bin]]
 name = "ppnet"

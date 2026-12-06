@@ -8,10 +8,35 @@ TARGET_USER="${PPNET_USER:-${SUDO_USER:-}}"
 
 FALLBACK_MIRRORS="https://ghfast.top https://gh-proxy.com https://ghproxy.net"
 
-if [ "$(uname -s)" != "Darwin" ]; then
-  echo "错误: ppnet 仅支持 macOS。" >&2
-  exit 1
-fi
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$OS" in
+  Darwin)
+    case "$ARCH" in
+      arm64|aarch64) TARGET_TRIPLE="aarch64-apple-darwin" ;;
+      x86_64)        TARGET_TRIPLE="x86_64-apple-darwin" ;;
+      *)
+        echo "错误: 不支持的 macOS 架构: $ARCH" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  Linux)
+    case "$ARCH" in
+      x86_64|amd64)  TARGET_TRIPLE="x86_64-unknown-linux-musl" ;;
+      aarch64|arm64) TARGET_TRIPLE="aarch64-unknown-linux-musl" ;;
+      *)
+        echo "错误: 不支持的 Linux 架构: $ARCH" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "错误: ppnet 仅支持 macOS 与 Linux (当前系统: $OS)。" >&2
+    exit 1
+    ;;
+esac
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "错误: 安装系统常驻服务需要 root 权限，请使用 sudo 运行。" >&2
@@ -23,16 +48,6 @@ if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
   echo "  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo PPNET_USER=<你的用户名> PPNET_MIRROR=https://ghfast.top sh" >&2
   exit 1
 fi
-
-ARCH="$(uname -m)"
-case "$ARCH" in
-  arm64|aarch64) TARGET_TRIPLE="aarch64-apple-darwin" ;;
-  x86_64)        TARGET_TRIPLE="x86_64-apple-darwin" ;;
-  *)
-    echo "错误: 不支持的架构: $ARCH" >&2
-    exit 1
-    ;;
-esac
 
 TMPDIR_WORK="$(mktemp -d /tmp/ppnet-install.XXXXXX)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
@@ -65,6 +80,18 @@ format_url() {
   else
     clean_src="${src%/}"
     printf '%s/%s' "$clean_src" "$raw"
+  fi
+}
+
+compute_sha256() {
+  file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{ print $1 }'
+  else
+    echo "错误: 系统缺少 sha256sum 或 shasum 命令" >&2
+    exit 1
   fi
 }
 
@@ -117,7 +144,7 @@ ARCHIVE_PATH="${TMPDIR_WORK}/${ARCHIVE_NAME}"
 echo "正在下载 ${ARCHIVE_NAME} (版本 ${TAG_NAME}, 来源 ${CHOSEN_SRC})..."
 curl -fSL --connect-timeout 15 --max-time 180 -H "User-Agent: ppnet-installer" -o "$ARCHIVE_PATH" "$ARCHIVE_URL"
 
-ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{ print $1 }')"
+ACTUAL_SHA="$(compute_sha256 "$ARCHIVE_PATH")"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
   echo "错误: SHA256 校验失败！" >&2
   echo "  期望: $EXPECTED_SHA" >&2
@@ -128,6 +155,8 @@ echo "  [OK] SHA256 校验通过"
 
 tar -xzf "$ARCHIVE_PATH" -C "$TMPDIR_WORK"
 chmod +x "${TMPDIR_WORK}/ppnet"
-xattr -d com.apple.quarantine "${TMPDIR_WORK}/ppnet" 2>/dev/null || true
+if [ "$OS" = "Darwin" ]; then
+  xattr -d com.apple.quarantine "${TMPDIR_WORK}/ppnet" 2>/dev/null || true
+fi
 
 "${TMPDIR_WORK}/ppnet" install --user "$TARGET_USER"

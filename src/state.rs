@@ -1,8 +1,6 @@
 use std::fs;
 use std::path::Path;
 
-pub const DEFAULT_STATE_PATH: &str = "/Library/Application Support/ppnet/state.json";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsBackup {
     pub service: String,

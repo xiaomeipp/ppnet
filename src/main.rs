@@ -2,22 +2,29 @@ mod config;
 mod daemon;
 mod dns_server;
 mod dns_wire;
+#[cfg(target_os = "macos")]
 mod install;
 mod ipc;
+mod linux_fw;
+mod linux_install;
+mod linux_net;
+#[cfg(target_os = "macos")]
 mod macos_net;
+#[cfg(target_os = "macos")]
 mod pf;
+mod platform;
 mod presets;
 mod state;
 mod update;
 
 use crate::config::Config;
 use crate::daemon::DaemonOptions;
-use crate::ipc::{DaemonStatus, IpcRequest, DEFAULT_SOCKET_PATH};
-use crate::state::DEFAULT_STATE_PATH;
+use crate::ipc::{DaemonStatus, IpcRequest};
+use crate::platform::{DEFAULT_SOCKET_PATH, DEFAULT_STATE_PATH};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -66,7 +73,7 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        r#"ppnet {ver} — macOS 常驻系统级网址白名单防火墙 (PF + 本地 DNS 代理)
+        r#"ppnet {ver} — 常驻系统级网址白名单防火墙 [{os}]
 
 用法:
   ppnet <命令> [选项]
@@ -82,18 +89,19 @@ fn print_help() {
   preset  <list|show|on|off> [预设名...]     管理内置应用预设白名单（如 wechat, qq, todesk）
   test    <网址/域名/IP...> [--config <p>]   测试指定网址/域名是否会被白名单放行
   init    [--config <path>] [--force]        初始化 ~/.ppnet/config.yml 默认配置模板
-  logs    [-n <行数>] [-f]                   查看常驻守护进程日志 (/var/log/ppnet.log)
+  logs    [-n <行数>] [-f]                   查看常驻守护进程日志
 
 系统管理命令 (需要 sudo):
-  sudo ppnet install   [--user <用户名>]     安装为系统常驻 LaunchDaemon（仅需执行一次）
+  sudo ppnet install   [--user <用户名>]     安装为系统常驻守护进程（仅需执行一次）
   sudo ppnet update    [--mirror <url|none>] [--proxy <url>] [--auto-off] [--force] [--version <tag>]
                                              从 GitHub Releases 自动下载校验并更新（直连失败自动回退镜像）
-  sudo ppnet uninstall                       卸载常驻服务并还原 PF 配置（保留 ~/.ppnet/config.yml）
+  sudo ppnet uninstall                       卸载常驻服务并还原系统网络配置（保留 ~/.ppnet/config.yml）
   sudo ppnet recover   [--force-dhcp]        紧急恢复网络（即使守护进程异常也可一键恢复）
 
 配置文件默认路径: ~/.ppnet/config.yml
 "#,
-        ver = VERSION
+        ver = VERSION,
+        os = platform::OS_DISPLAY_NAME
     );
 }
 
@@ -549,36 +557,18 @@ fn cmd_test(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_logs(args: &[String]) -> Result<(), String> {
-    let log_path = Path::new(install::LOG_FILE_PATH);
-    if !log_path.exists() {
-        return Err(format!("日志文件 {} 尚不存在（守护进程可能尚未安装）", log_path.display()));
-    }
     let lines = extract_flag_value(args, "-n")?.unwrap_or_else(|| "50".to_string());
     let follow = has_flag(args, "-f");
-
-    let mut cmd = Command::new("/usr/bin/tail");
-    cmd.args(["-n", &lines]);
-    if follow {
-        cmd.arg("-f");
-    }
-    cmd.arg(log_path);
-
-    let status = cmd
-        .status()
-        .map_err(|e| format!("读取日志失败: {}", e))?;
-    if !status.success() {
-        return Err("tail 命令执行失败".to_string());
-    }
-    Ok(())
+    platform::sys::show_logs(&lines, follow)
 }
 
 fn cmd_install(args: &[String]) -> Result<(), String> {
     let user = extract_flag_value(args, "--user")?;
-    install::install(user.as_deref())
+    platform::sys::install(user.as_deref())
 }
 
 fn cmd_uninstall(_args: &[String]) -> Result<(), String> {
-    install::uninstall()
+    platform::sys::uninstall()
 }
 
 fn cmd_update(args: &[String]) -> Result<(), String> {
@@ -609,7 +599,7 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
 
 fn cmd_recover(args: &[String]) -> Result<(), String> {
     let force_dhcp = has_flag(args, "--force-dhcp");
-    install::recover(force_dhcp)
+    platform::sys::recover(force_dhcp)
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {

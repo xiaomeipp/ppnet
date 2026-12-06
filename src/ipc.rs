@@ -4,8 +4,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-pub const DEFAULT_SOCKET_PATH: &str = "/var/run/ppnet/ppnet.sock";
-
 #[derive(Debug, Clone)]
 pub enum IpcRequest {
     On {
