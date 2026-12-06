@@ -94,6 +94,12 @@ ppnet on
 # 查看当前状态、拦截统计、以及最近被拦截的域名（排查页面资源依赖非常方便）
 ppnet status
 
+# 内置应用预设白名单（一键放行微信、QQ、ToDesk，不误放腾讯视频/新闻等网站）
+ppnet preset list
+ppnet preset on wechat qq     # 开启状态下自动热重载生效
+ppnet preset off qq
+ppnet preset show wechat
+
 # 动态添加白名单（如果 ppnet 当前为 ON，自动重载立即生效）
 ppnet add https://docs.python.org "*.pypi.org"
 
@@ -123,6 +129,11 @@ ppnet off
 ## 配置文件说明 (`~/.ppnet/config.yml`)
 
 ```yaml
+# 可选：内置应用预设白名单 (wechat, qq, todesk)
+presets:
+  - wechat
+  - qq
+
 whitelist:
   # 支持完整 URL（自动提取主机名）、精确域名、通配符域名、IP 或 CIDR
   - https://github.com

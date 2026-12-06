@@ -187,7 +187,7 @@ impl DaemonController {
             Ok(c) => c,
             Err(e) => return IpcResponse::err(e),
         };
-        if cfg.rules.is_empty() && !allow_empty {
+        if cfg.is_effective_empty() && !allow_empty {
             return IpcResponse::err(format!(
                 "配置文件 {} 的白名单为空！为防止彻底断网已阻止开启（如确认需要彻底断网，请加 --allow-empty）",
                 cfg_path.display()
@@ -389,7 +389,7 @@ impl DaemonController {
             Ok(c) => c,
             Err(e) => return IpcResponse::err(e),
         };
-        if cfg.rules.is_empty() && !allow_empty {
+        if cfg.is_effective_empty() && !allow_empty {
             return IpcResponse::err(format!(
                 "配置文件 {} 的白名单为空，拒绝重载（如需空表请加 --allow-empty）",
                 cfg_path.display()

@@ -1,3 +1,4 @@
+use crate::presets::{available_preset_names, find_preset};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -149,6 +150,7 @@ impl WhitelistRule {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub presets: Vec<String>,
     pub rules: Vec<WhitelistRule>,
     pub settings: Settings,
 }
@@ -161,6 +163,7 @@ impl Config {
     }
 
     pub fn parse_yaml(content: &str) -> Result<Self, String> {
+        let mut raw_presets: Vec<(usize, String)> = Vec::new();
         let mut raw_entries: Vec<(usize, String)> = Vec::new();
         let mut settings = Settings::default();
         let mut fallback_dns_override: Vec<IpAddr> = Vec::new();
@@ -199,6 +202,11 @@ impl Config {
                                 raw_entries.push((line_no, val));
                             }
                         }
+                        ParseSection::Presets => {
+                            if !val.is_empty() {
+                                raw_presets.push((line_no, val));
+                            }
+                        }
                         ParseSection::FallbackDns => {
                             if !val.is_empty() {
                                 let ip = val.parse::<IpAddr>().map_err(|_| {
@@ -222,6 +230,15 @@ impl Config {
 
                 if indent == 0 {
                     match key.as_str() {
+                        "presets" | "preset" | "apps" => {
+                            section = ParseSection::Presets;
+                            if !val_trimmed.is_empty() {
+                                for item in parse_inline_list(val_trimmed, line_no)? {
+                                    raw_presets.push((line_no, item));
+                                }
+                            }
+                            continue;
+                        }
                         "whitelist" | "allow" | "allowed" | "domains" | "urls" | "sites" => {
                             section = ParseSection::Whitelist;
                             if !val_trimmed.is_empty() {
@@ -282,6 +299,22 @@ impl Config {
             settings.fallback_dns = fallback_dns_override;
         }
 
+        let mut presets = Vec::new();
+        let mut seen_presets = HashSet::new();
+        for (line_no, raw_name) in raw_presets {
+            let def = find_preset(&raw_name).ok_or_else(|| {
+                format!(
+                    "配置第 {} 行: 未知预设 '{}'（可选预设: {}）",
+                    line_no,
+                    raw_name,
+                    available_preset_names().join(", ")
+                )
+            })?;
+            if seen_presets.insert(def.name) {
+                presets.push(def.name.to_string());
+            }
+        }
+
         let mut rules = Vec::with_capacity(raw_entries.len());
         let mut seen = HashSet::new();
         for (line_no, raw) in raw_entries {
@@ -293,26 +326,70 @@ impl Config {
             }
         }
 
-        Ok(Config { rules, settings })
+        Ok(Config {
+            presets,
+            rules,
+            settings,
+        })
+    }
+
+    /// Returns all effective rules: explicit `whitelist` entries plus rules expanded from `presets`.
+    pub fn effective_rules(&self) -> Vec<WhitelistRule> {
+        let mut out = Vec::with_capacity(self.rules.len() + self.presets.len() * 12);
+        let mut seen = HashSet::new();
+
+        for rule in &self.rules {
+            let key = format!("{}:{}", rule.kind_label(), rule.normalized_display());
+            if seen.insert(key) {
+                out.push(rule.clone());
+            }
+        }
+
+        for preset_name in &self.presets {
+            if let Some(def) = find_preset(preset_name) {
+                for &entry in def.entries {
+                    if let Ok(mut rule) = parse_whitelist_entry(entry) {
+                        let key = format!("{}:{}", rule.kind_label(), rule.normalized_display());
+                        if seen.insert(key) {
+                            let label = format!("{} [preset:{}]", entry, def.name);
+                            match &mut rule {
+                                WhitelistRule::ExactDomain { raw, .. }
+                                | WhitelistRule::WildcardDomain { raw, .. }
+                                | WhitelistRule::Ip { raw, .. }
+                                | WhitelistRule::Cidr { raw, .. } => *raw = label,
+                            }
+                            out.push(rule);
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    pub fn is_effective_empty(&self) -> bool {
+        self.effective_rules().is_empty()
     }
 
     pub fn build_matcher(&self) -> WhitelistMatcher {
-        WhitelistMatcher::new(&self.rules, self.settings.auto_subdomains)
+        let all = self.effective_rules();
+        WhitelistMatcher::new(&all, self.settings.auto_subdomains)
     }
 
     pub fn static_domains(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for rule in &self.rules {
+        for rule in self.effective_rules() {
             match rule {
                 WhitelistRule::ExactDomain { domain, .. } => {
                     if seen.insert(domain.clone()) {
-                        out.push(domain.clone());
+                        out.push(domain);
                     }
                 }
                 WhitelistRule::WildcardDomain { suffix, .. } => {
                     if seen.insert(suffix.clone()) {
-                        out.push(suffix.clone());
+                        out.push(suffix);
                     }
                 }
                 _ => {}
@@ -323,7 +400,7 @@ impl Config {
 
     pub fn static_ips_and_cidrs(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for rule in &self.rules {
+        for rule in self.effective_rules() {
             match rule {
                 WhitelistRule::Ip { ip, .. } => out.push(ip.to_string()),
                 WhitelistRule::Cidr { cidr, .. } => out.push(cidr.to_string()),
@@ -337,7 +414,7 @@ impl Config {
         let mut domains = 0;
         let mut wildcards = 0;
         let mut ips = 0;
-        for r in &self.rules {
+        for r in self.effective_rules() {
             match r {
                 WhitelistRule::ExactDomain { .. } => domains += 1,
                 WhitelistRule::WildcardDomain { .. } => wildcards += 1,
@@ -463,6 +540,7 @@ impl FromFallbackMarker for () {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParseSection {
     Root,
+    Presets,
     Whitelist,
     Settings,
     FallbackDns,
@@ -820,6 +898,11 @@ pub fn default_config_template() -> &'static str {
 # 运行 `ppnet off` 后恢复正常联网。
 # 修改本文件后，若 ppnet 已开启，可运行 `ppnet reload` 热加载生效。
 
+# 内置应用预设白名单（可选: wechat, qq, todesk；也可用 `ppnet preset on wechat qq` 管理）
+# presets:
+#   - wechat
+#   - qq
+
 whitelist:
   # 支持完整 URL（自动提取域名）、精确域名、通配符域名、IP 或 CIDR
   - https://github.com
@@ -1105,6 +1188,216 @@ fn parse_index_selector(raw: &str) -> Result<Option<Vec<usize>>, String> {
     Ok(None)
 }
 
+pub fn enable_presets_in_config(path: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    if !path.exists() {
+        init_config(path, false)?;
+    }
+
+    let mut validated = Vec::new();
+    for raw in names {
+        let def = find_preset(raw).ok_or_else(|| {
+            format!(
+                "未知预设 '{}'（可选预设: {}）",
+                raw,
+                available_preset_names().join(", ")
+            )
+        })?;
+        if !validated.contains(&def.name.to_string()) {
+            validated.push(def.name.to_string());
+        }
+    }
+
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("读取配置失败 {}: {}", path.display(), e))?;
+    let existing = Config::parse_yaml(&content)?;
+    let existing_set: HashSet<String> = existing.presets.iter().cloned().collect();
+
+    let to_add: Vec<String> = validated
+        .into_iter()
+        .filter(|n| !existing_set.contains(n))
+        .collect();
+    if to_add.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    let mut presets_header_idx: Option<usize> = None;
+    let mut presets_inline_items: Option<Vec<String>> = None;
+    let mut insert_idx: Option<usize> = None;
+    let mut whitelist_idx: Option<usize> = None;
+    let mut in_presets = false;
+
+    for (i, line) in lines.iter().enumerate() {
+        let stripped = strip_yaml_comment(line);
+        let trimmed = stripped.trim();
+        let indent = line.len() - line.trim_start_matches(' ').len();
+
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('-') {
+            if let Some((k, v)) = split_key_value(trimmed) {
+                let kl = unquote(k.trim()).to_ascii_lowercase();
+                if matches!(kl.as_str(), "presets" | "preset" | "apps") {
+                    in_presets = true;
+                    presets_header_idx = Some(i);
+                    insert_idx = Some(i + 1);
+                    let vt = v.trim();
+                    if !vt.is_empty() {
+                        presets_inline_items = Some(parse_inline_list(vt, i + 1)?);
+                    }
+                    continue;
+                } else {
+                    if in_presets {
+                        in_presets = false;
+                    }
+                    if whitelist_idx.is_none()
+                        && matches!(
+                            kl.as_str(),
+                            "whitelist" | "allow" | "allowed" | "domains" | "urls" | "sites"
+                        )
+                    {
+                        whitelist_idx = Some(i);
+                    }
+                }
+            }
+        }
+        if in_presets && trimmed.starts_with('-') {
+            insert_idx = Some(i + 1);
+        }
+    }
+
+    if let (Some(h_idx), Some(inline_existing)) = (presets_header_idx, presets_inline_items) {
+        // Convert inline `presets: [a]` to clean multi-line block
+        let mut combined = inline_existing;
+        combined.extend(to_add.iter().cloned());
+        lines[h_idx] = "presets:".to_string();
+        for (offset, item) in combined.iter().enumerate() {
+            lines.insert(h_idx + 1 + offset, format!("  - {}", item));
+        }
+    } else if let Some(idx) = insert_idx {
+        for (offset, item) in to_add.iter().enumerate() {
+            lines.insert(idx + offset, format!("  - {}", item));
+        }
+    } else if let Some(w_idx) = whitelist_idx {
+        let mut block = vec!["presets:".to_string()];
+        for item in &to_add {
+            block.push(format!("  - {}", item));
+        }
+        block.push(String::new());
+        for (offset, l) in block.into_iter().enumerate() {
+            lines.insert(w_idx + offset, l);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("presets:".to_string());
+        for item in &to_add {
+            lines.push(format!("  - {}", item));
+        }
+    }
+
+    let mut new_content = lines.join("\n");
+    if !new_content.ends_with('\n') {
+        new_content.push('\n');
+    }
+    Config::parse_yaml(&new_content)?;
+    fs::write(path, new_content)
+        .map_err(|e| format!("写入配置失败 {}: {}", path.display(), e))?;
+    Ok(to_add)
+}
+
+pub fn disable_presets_in_config(path: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("读取配置失败 {}: {}", path.display(), e))?;
+    let targets: HashSet<String> = names.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+
+    let mut removed = Vec::new();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_presets = false;
+    let mut presets_header_out_idx: Option<usize> = None;
+    let mut presets_remaining: usize = 0;
+
+    for line in content.lines() {
+        let stripped = strip_yaml_comment(line);
+        let trimmed = stripped.trim();
+        let indent = line.len() - line.trim_start_matches(' ').len();
+
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('-') {
+            if let Some((k, v)) = split_key_value(trimmed) {
+                let kl = unquote(k.trim()).to_ascii_lowercase();
+                if matches!(kl.as_str(), "presets" | "preset" | "apps") {
+                    in_presets = true;
+                    let vt = v.trim();
+                    if !vt.is_empty() {
+                        // Handle inline `presets: [wechat, qq]`
+                        let items = parse_inline_list(vt, 1)?;
+                        let mut kept = Vec::new();
+                        for item in items {
+                            if targets.contains(&item.to_ascii_lowercase()) {
+                                removed.push(item);
+                            } else {
+                                kept.push(item);
+                            }
+                        }
+                        if !kept.is_empty() {
+                            out_lines.push("presets:".to_string());
+                            for item in kept {
+                                out_lines.push(format!("  - {}", item));
+                            }
+                        }
+                        in_presets = false;
+                        continue;
+                    }
+                    presets_header_out_idx = Some(out_lines.len());
+                    presets_remaining = 0;
+                    out_lines.push(line.to_string());
+                    continue;
+                } else {
+                    if in_presets && presets_remaining == 0 {
+                        if let Some(h_idx) = presets_header_out_idx.take() {
+                            out_lines.remove(h_idx);
+                        }
+                    }
+                    in_presets = false;
+                }
+            }
+        }
+
+        if in_presets && trimmed.starts_with('-') {
+            if let Some(rest) = trimmed.strip_prefix('-') {
+                let item = unquote(rest.trim());
+                if targets.contains(&item.to_ascii_lowercase()) {
+                    removed.push(item);
+                    continue;
+                } else {
+                    presets_remaining += 1;
+                }
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    if in_presets && presets_remaining == 0 {
+        if let Some(h_idx) = presets_header_out_idx {
+            if h_idx < out_lines.len() {
+                out_lines.remove(h_idx);
+            }
+        }
+    }
+
+    if !removed.is_empty() {
+        let mut new_content = out_lines.join("\n");
+        if !new_content.ends_with('\n') {
+            new_content.push('\n');
+        }
+        Config::parse_yaml(&new_content)?;
+        fs::write(path, new_content)
+            .map_err(|e| format!("写入配置失败 {}: {}", path.display(), e))?;
+    }
+
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,6 +1511,56 @@ settings:
         // Out-of-range index should return an error
         assert!(remove_entries_from_config(&tmp, &["99".to_string()]).is_err());
         assert!(remove_entries_from_config(&tmp, &["0".to_string()]).is_err());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_presets_wechat_and_qq_matching_and_editing() {
+        let yaml = r#"
+presets:
+  - wechat
+  - qq
+whitelist:
+  - github.com
+"#;
+        let cfg = Config::parse_yaml(yaml).unwrap();
+        assert_eq!(cfg.presets, vec!["wechat", "qq"]);
+        let m = cfg.build_matcher();
+
+        // WeChat domains allowed
+        assert!(m.match_domain("short.weixin.qq.com").is_some());
+        assert!(m.match_domain("mmbiz.qpic.cn").is_some());
+        assert!(m.match_domain("res.wx.qq.com").is_some());
+        // QQ domains allowed
+        assert!(m.match_domain("shortconn.im.qcloud.com").is_some());
+        assert!(m.match_domain("short.my-imcloud.com").is_some());
+        assert!(m.match_domain("short.im.tencent.cn").is_some());
+        assert!(m.match_domain("msfwifi.3g.qq.com").is_some());
+        assert!(m.match_domain("multimedia.nt.qq.com.cn").is_some());
+        assert!(m.match_domain("ssl.ptlogin2.qq.com").is_some());
+        // Entertainment qq.com sites MUST stay blocked!
+        assert!(m.match_domain("v.qq.com").is_none());
+        assert!(m.match_domain("news.qq.com").is_none());
+        assert!(m.match_domain("y.qq.com").is_none());
+        assert!(m.match_domain("google.com").is_none());
+
+        // Enable / disable presets in file
+        let tmp = std::env::temp_dir().join("ppnet_test_presets.yml");
+        let _ = fs::remove_file(&tmp);
+        init_config(&tmp, true).unwrap();
+
+        let enabled = enable_presets_in_config(&tmp, &["wechat".to_string(), "qq".to_string()]).unwrap();
+        assert_eq!(enabled, vec!["wechat", "qq"]);
+        let loaded = Config::load(&tmp).unwrap();
+        assert_eq!(loaded.presets, vec!["wechat", "qq"]);
+
+        let disabled = disable_presets_in_config(&tmp, &["qq".to_string()]).unwrap();
+        assert_eq!(disabled, vec!["qq"]);
+        let loaded2 = Config::load(&tmp).unwrap();
+        assert_eq!(loaded2.presets, vec!["wechat"]);
+        assert!(loaded2.build_matcher().match_domain("short.weixin.qq.com").is_some());
+        assert!(loaded2.build_matcher().match_domain("shortconn.im.qcloud.com").is_none());
 
         let _ = fs::remove_file(&tmp);
     }

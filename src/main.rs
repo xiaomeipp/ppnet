@@ -6,6 +6,7 @@ mod install;
 mod ipc;
 mod macos_net;
 mod pf;
+mod presets;
 mod state;
 mod update;
 
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
         "list" | "ls" => cmd_list(rest),
         "add" => cmd_add(rest),
         "remove" | "rm" => cmd_remove(rest),
+        "preset" | "presets" => cmd_preset(rest),
         "test" => cmd_test(rest),
         "logs" | "log" => cmd_logs(rest),
         "install" => cmd_install(rest),
@@ -77,6 +79,7 @@ fn print_help() {
   list    [--config <path>]                  列出当前白名单规则与序号
   add     <网址/域名/IP...> [--config <p>]   添加条目到白名单（ppnet 为 ON 时自动重载生效）
   rm      <网址/域名/序号...> [--config <p>] 按域名或列表序号移除白名单条目（别名 remove，ON 时自动重载）
+  preset  <list|show|on|off> [预设名...]     管理内置应用预设白名单（如 wechat, qq, todesk）
   test    <网址/域名/IP...> [--config <p>]   测试指定网址/域名是否会被白名单放行
   init    [--config <path>] [--force]        初始化 ~/.ppnet/config.yml 默认配置模板
   logs    [-n <行数>] [-f]                   查看常驻守护进程日志 (/var/log/ppnet.log)
@@ -166,9 +169,9 @@ fn cmd_on(args: &[String]) -> Result<(), String> {
 
     // Fail fast on config syntax error on client side
     let cfg = Config::load(&cfg_path)?;
-    if cfg.rules.is_empty() && !allow_empty {
+    if cfg.is_effective_empty() && !allow_empty {
         return Err(format!(
-            "配置文件 {} 的白名单为空！请添加至少一个允许访问的网址（或使用 --allow-empty）。",
+            "配置文件 {} 的白名单与预设均为空！请添加至少一个允许访问的网址或启用预设（或使用 --allow-empty）。",
             cfg_path.display()
         ));
     }
@@ -327,12 +330,27 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
         cfg.settings.refresh_interval_secs
     );
 
+    if !cfg.presets.is_empty() {
+        println!("已启用应用预设 ({} 个):", cfg.presets.len());
+        for name in &cfg.presets {
+            if let Some(def) = presets::find_preset(name) {
+                println!(
+                    "  * {:<8} ({} 条域名) — {}",
+                    def.name,
+                    def.entries.len(),
+                    def.description
+                );
+            }
+        }
+        println!();
+    }
+
     if cfg.rules.is_empty() {
-        println!("(白名单为空)");
+        println!("(自定义白名单为空)");
         return Ok(());
     }
 
-    println!("白名单条目 ({} 条):", cfg.rules.len());
+    println!("自定义白名单条目 ({} 条，可用 `ppnet rm <序号>` 删除):", cfg.rules.len());
     for (idx, r) in cfg.rules.iter().enumerate() {
         let norm = r.normalized_display();
         if norm == r.raw() {
@@ -387,6 +405,102 @@ fn cmd_remove(args: &[String]) -> Result<(), String> {
     println!("已从 {} 移除: {}", cfg_path.display(), removed.join(", "));
     auto_reload_if_active(&sock_path, &cfg_path);
     Ok(())
+}
+
+fn cmd_preset(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let sock_path = resolve_socket_path(args)?;
+    let pos = positional_args(args, &["--config", "--socket"]);
+
+    if pos.is_empty() || matches!(pos[0].as_str(), "list" | "ls") {
+        let enabled: std::collections::HashSet<String> = Config::load(&cfg_path)
+            .map(|c| c.presets.into_iter().collect())
+            .unwrap_or_default();
+        println!("内置应用预设白名单 (配置: {}):\n", cfg_path.display());
+        for def in presets::PRESETS {
+            let mark = if enabled.contains(def.name) {
+                "[已启用]"
+            } else {
+                "[未启用]"
+            };
+            println!(
+                "  {} {:<8} ({:>2} 条域名)  {}",
+                mark,
+                def.name,
+                def.entries.len(),
+                def.description
+            );
+        }
+        println!("\n用法:");
+        println!("  ppnet preset on  wechat qq     # 启用预设（ON 状态下自动重载）");
+        println!("  ppnet preset off qq            # 关闭预设（ON 状态下自动重载）");
+        println!("  ppnet preset show wechat       # 查看预设包含的全部域名");
+        return Ok(());
+    }
+
+    let action = pos[0].as_str();
+    let names = &pos[1..];
+
+    match action {
+        "show" | "info" => {
+            if names.is_empty() {
+                return Err(format!(
+                    "请指定要查看的预设名（可选: {}）",
+                    presets::available_preset_names().join(", ")
+                ));
+            }
+            for name in names {
+                let def = presets::find_preset(name).ok_or_else(|| {
+                    format!(
+                        "未知预设 '{}'（可选: {}）",
+                        name,
+                        presets::available_preset_names().join(", ")
+                    )
+                })?;
+                println!("预设 {} — {} ({} 条):", def.name, def.description, def.entries.len());
+                for e in def.entries {
+                    println!("  - {}", e);
+                }
+            }
+            Ok(())
+        }
+        "on" | "enable" | "add" => {
+            if names.is_empty() {
+                return Err(format!(
+                    "请指定要启用的预设名，例如: ppnet preset on wechat qq（可选: {}）",
+                    presets::available_preset_names().join(", ")
+                ));
+            }
+            let added = config::enable_presets_in_config(&cfg_path, names)?;
+            if added.is_empty() {
+                println!("指定预设均已启用 ({})", cfg_path.display());
+                return Ok(());
+            }
+            println!("已启用预设 ({}): {}", cfg_path.display(), added.join(", "));
+            auto_reload_if_active(&sock_path, &cfg_path);
+            Ok(())
+        }
+        "off" | "disable" | "rm" | "remove" => {
+            if names.is_empty() {
+                return Err(format!(
+                    "请指定要关闭的预设名，例如: ppnet preset off qq（可选: {}）",
+                    presets::available_preset_names().join(", ")
+                ));
+            }
+            let removed = config::disable_presets_in_config(&cfg_path, names)?;
+            if removed.is_empty() {
+                println!("指定预设当前未启用 ({})", cfg_path.display());
+                return Ok(());
+            }
+            println!("已关闭预设 ({}): {}", cfg_path.display(), removed.join(", "));
+            auto_reload_if_active(&sock_path, &cfg_path);
+            Ok(())
+        }
+        other => Err(format!(
+            "未知 preset 子命令 '{}'（支持: list, show, on, off）",
+            other
+        )),
+    }
 }
 
 fn auto_reload_if_active(sock_path: &Path, cfg_path: &Path) {
