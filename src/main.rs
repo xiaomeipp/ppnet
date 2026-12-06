@@ -1,0 +1,511 @@
+mod config;
+mod daemon;
+mod dns_server;
+mod dns_wire;
+mod install;
+mod ipc;
+mod macos_net;
+mod pf;
+mod state;
+mod update;
+
+use crate::config::Config;
+use crate::daemon::DaemonOptions;
+use crate::ipc::{DaemonStatus, IpcRequest, DEFAULT_SOCKET_PATH};
+use crate::state::DEFAULT_STATE_PATH;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("ppnet {}", VERSION);
+        return ExitCode::SUCCESS;
+    }
+
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+
+    let res = match cmd {
+        "on" => cmd_on(rest),
+        "off" => cmd_off(rest),
+        "reload" => cmd_reload(rest),
+        "status" => cmd_status(rest),
+        "init" => cmd_init(rest),
+        "list" | "ls" => cmd_list(rest),
+        "add" => cmd_add(rest),
+        "remove" | "rm" => cmd_remove(rest),
+        "test" => cmd_test(rest),
+        "logs" | "log" => cmd_logs(rest),
+        "install" => cmd_install(rest),
+        "uninstall" => cmd_uninstall(rest),
+        "update" | "upgrade" => cmd_update(rest),
+        "recover" => cmd_recover(rest),
+        "daemon" => cmd_daemon(rest),
+        other => Err(format!("未知命令 '{}'\n运行 `ppnet --help` 查看帮助", other)),
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("错误: {}", err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        r#"ppnet {ver} — macOS 常驻系统级网址白名单防火墙 (PF + 本地 DNS 代理)
+
+用法:
+  ppnet <命令> [选项]
+
+日常命令 (安装后无需 sudo):
+  on      [--config <path>] [--allow-empty]  开启白名单拦截（仅允许 ~/.ppnet/config.yml 中的网址）
+  off                                        关闭拦截并恢复原始网络
+  reload  [--config <path>]                  热重载 ~/.ppnet/config.yml 白名单
+  status                                     查看守护进程状态、拦截统计及最近被拦域名
+  list    [--config <path>]                  列出当前白名单规则与配置
+  add     <网址/域名/IP...> [--config <p>]   添加条目到白名单（开启状态下自动热重载）
+  remove  <网址/域名/IP...> [--config <p>]   从白名单移除条目（开启状态下自动热重载）
+  test    <网址/域名/IP...> [--config <p>]   测试指定网址/域名是否会被白名单放行
+  init    [--config <path>] [--force]        初始化 ~/.ppnet/config.yml 默认配置模板
+  logs    [-n <行数>] [-f]                   查看常驻守护进程日志 (/var/log/ppnet.log)
+
+系统管理命令 (需要 sudo):
+  sudo ppnet install   [--user <用户名>]     安装为系统常驻 LaunchDaemon（仅需执行一次）
+  sudo ppnet update    [--auto-off] [--force] [--version <tag>] [--repo <owner/repo>]
+                                             从 GitHub Releases 自动下载校验并更新常驻服务
+  sudo ppnet uninstall                       卸载常驻服务并还原 PF 配置（保留 ~/.ppnet/config.yml）
+  sudo ppnet recover   [--force-dhcp]        紧急恢复网络（即使守护进程异常也可一键恢复）
+
+配置文件默认路径: ~/.ppnet/config.yml
+"#,
+        ver = VERSION
+    );
+}
+
+fn extract_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1 >= args.len() {
+                return Err(format!("参数 {} 缺少取值", flag));
+            }
+            return Ok(Some(args[i + 1].clone()));
+        }
+        if let Some(val) = args[i].strip_prefix(&format!("{}=", flag)) {
+            return Ok(Some(val.to_string()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if value_flags.iter().any(|f| arg == f) {
+            i += 2;
+            continue;
+        }
+        if value_flags.iter().any(|f| arg.starts_with(&format!("{}=", f))) {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+fn resolve_cli_config_path(args: &[String]) -> Result<PathBuf, String> {
+    if let Some(p) = extract_flag_value(args, "--config")? {
+        return Ok(PathBuf::from(p));
+    }
+    config::default_config_path()
+}
+
+fn resolve_socket_path(args: &[String]) -> Result<PathBuf, String> {
+    if let Some(p) = extract_flag_value(args, "--socket")? {
+        return Ok(PathBuf::from(p));
+    }
+    Ok(PathBuf::from(DEFAULT_SOCKET_PATH))
+}
+
+fn cmd_on(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let sock_path = resolve_socket_path(args)?;
+    let allow_empty = has_flag(args, "--allow-empty");
+
+    if !cfg_path.exists() {
+        return Err(format!(
+            "配置文件 {} 不存在！\n请先运行 `ppnet init` 生成模板并编辑白名单。",
+            cfg_path.display()
+        ));
+    }
+
+    // Fail fast on config syntax error on client side
+    let cfg = Config::load(&cfg_path)?;
+    if cfg.rules.is_empty() && !allow_empty {
+        return Err(format!(
+            "配置文件 {} 的白名单为空！请添加至少一个允许访问的网址（或使用 --allow-empty）。",
+            cfg_path.display()
+        ));
+    }
+
+    let abs_cfg = fs::canonicalize(&cfg_path).unwrap_or(cfg_path);
+    let resp = ipc::send_request(
+        &sock_path,
+        &IpcRequest::On {
+            config_path: Some(abs_cfg.to_string_lossy().to_string()),
+            allow_empty,
+        },
+    )?;
+
+    if !resp.ok {
+        return Err(resp.message);
+    }
+    println!("[ON] {}", resp.message);
+    if let Some(st) = resp.status {
+        println!("  配置文件: {}", st.config_path);
+        println!("  上游 DNS: {}", st.upstreams.join(", "));
+        println!("  局域网放行: {}", if st.allow_lan { "是" } else { "否" });
+    }
+    Ok(())
+}
+
+fn cmd_off(args: &[String]) -> Result<(), String> {
+    let sock_path = resolve_socket_path(args)?;
+    let resp = ipc::send_request(&sock_path, &IpcRequest::Off)?;
+    if !resp.ok {
+        return Err(resp.message);
+    }
+    println!("[OFF] {}", resp.message);
+    Ok(())
+}
+
+fn cmd_reload(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let sock_path = resolve_socket_path(args)?;
+    let allow_empty = has_flag(args, "--allow-empty");
+
+    let _ = Config::load(&cfg_path)?;
+    let abs_cfg = fs::canonicalize(&cfg_path).unwrap_or(cfg_path);
+
+    let resp = ipc::send_request(
+        &sock_path,
+        &IpcRequest::Reload {
+            config_path: Some(abs_cfg.to_string_lossy().to_string()),
+            allow_empty,
+        },
+    )?;
+    if !resp.ok {
+        return Err(resp.message);
+    }
+    println!("[RELOAD] {}", resp.message);
+    Ok(())
+}
+
+fn cmd_status(args: &[String]) -> Result<(), String> {
+    let sock_path = resolve_socket_path(args)?;
+    let resp = ipc::send_request(&sock_path, &IpcRequest::Status)?;
+    if !resp.ok {
+        return Err(resp.message);
+    }
+    if let Some(st) = resp.status {
+        print_status(&st);
+    } else {
+        println!("{}", resp.message);
+    }
+    Ok(())
+}
+
+fn print_status(st: &DaemonStatus) {
+    let state_str = if st.active {
+        "ON  (白名单拦截中)"
+    } else {
+        "OFF (未开启，正常联网)"
+    };
+    println!("状态:       {}", state_str);
+    println!("守护进程:   运行中 (PID={}, 运行时长={})", st.pid, format_duration(st.uptime_secs));
+    if !st.config_path.is_empty() {
+        println!("配置文件:   {}", st.config_path);
+    }
+    if st.active {
+        println!(
+            "白名单规则: 域名 {} | 通配符 {} | IP/CIDR {}",
+            st.rules_domains, st.rules_wildcards, st.rules_ips
+        );
+        println!("已放行 IP:  {} 个 (含预解析及实时动态放行)", st.allowed_ips_count);
+        println!("本地 DNS:   {}  |  上游 DNS: {}", st.dns_listen, st.upstreams.join(", "));
+        println!("接管网卡:   {}", st.services.join(", "));
+        println!(
+            "拦截策略:   {}  |  局域网放行: {}",
+            st.block_policy,
+            if st.allow_lan { "是" } else { "否" }
+        );
+        println!(
+            "DNS 统计:   总计 {}  |  放行 {}  |  拦截 {}",
+            st.dns_total, st.dns_allowed, st.dns_blocked
+        );
+        if !st.recent_blocked.is_empty() {
+            println!("\n最近被拦截的域名 (若页面异常可按需加入白名单):");
+            for d in &st.recent_blocked {
+                println!("  - {}", d);
+            }
+        }
+        if !st.recent_allowed.is_empty() {
+            println!("\n最近放行的域名:");
+            for d in &st.recent_allowed {
+                println!("  + {}", d);
+            }
+        }
+    }
+}
+
+fn format_duration(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if days > 0 {
+        format!("{}d {}h {}m", days, hours, mins)
+    } else if hours > 0 {
+        format!("{}h {}m {}s", hours, mins, rem)
+    } else if mins > 0 {
+        format!("{}m {}s", mins, rem)
+    } else {
+        format!("{}s", rem)
+    }
+}
+
+fn cmd_init(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let force = has_flag(args, "--force");
+    let created = config::init_config(&cfg_path, force)?;
+    if created {
+        println!("已生成白名单配置文件: {}", cfg_path.display());
+    } else {
+        println!(
+            "配置文件已存在: {}（如需覆盖请使用 `ppnet init --force`）",
+            cfg_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_list(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let cfg = Config::load(&cfg_path)?;
+    println!("配置文件: {}", cfg_path.display());
+    println!(
+        "设置: auto_subdomains={} | allow_lan={} | block_policy={} | dns_block_rcode={} | refresh={}s\n",
+        cfg.settings.auto_subdomains,
+        cfg.settings.allow_lan,
+        cfg.settings.block_policy.as_str(),
+        cfg.settings.dns_block_rcode.as_str(),
+        cfg.settings.refresh_interval_secs
+    );
+
+    if cfg.rules.is_empty() {
+        println!("(白名单为空)");
+        return Ok(());
+    }
+
+    println!("白名单条目 ({} 条):", cfg.rules.len());
+    for (idx, r) in cfg.rules.iter().enumerate() {
+        let norm = r.normalized_display();
+        if norm == r.raw() {
+            println!("  {:>2}. [{:<8}] {}", idx + 1, r.kind_label(), norm);
+        } else {
+            println!(
+                "  {:>2}. [{:<8}] {}  (来自: {})",
+                idx + 1,
+                r.kind_label(),
+                norm,
+                r.raw()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_add(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let sock_path = resolve_socket_path(args)?;
+    let entries = positional_args(args, &["--config", "--socket"]);
+    if entries.is_empty() {
+        return Err("请提供要添加的网址、域名或 IP，例如: ppnet add github.com \"*.openai.com\"".to_string());
+    }
+
+    let added = config::add_entries_to_config(&cfg_path, &entries)?;
+    if added.is_empty() {
+        println!("所有条目均已存在于白名单中 ({})", cfg_path.display());
+        return Ok(());
+    }
+    println!("已添加到 {}: {}", cfg_path.display(), added.join(", "));
+    auto_reload_if_active(&sock_path, &cfg_path);
+    Ok(())
+}
+
+fn cmd_remove(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let sock_path = resolve_socket_path(args)?;
+    let entries = positional_args(args, &["--config", "--socket"]);
+    if entries.is_empty() {
+        return Err("请提供要移除的网址、域名或 IP，例如: ppnet remove github.com".to_string());
+    }
+
+    let removed = config::remove_entries_from_config(&cfg_path, &entries)?;
+    if removed.is_empty() {
+        println!("未在 {} 中找到匹配的条目", cfg_path.display());
+        return Ok(());
+    }
+    println!("已从 {} 移除: {}", cfg_path.display(), removed.join(", "));
+    auto_reload_if_active(&sock_path, &cfg_path);
+    Ok(())
+}
+
+fn auto_reload_if_active(sock_path: &Path, cfg_path: &Path) {
+    if !sock_path.exists() {
+        return;
+    }
+    if let Ok(st_resp) = ipc::send_request(sock_path, &IpcRequest::Status) {
+        if st_resp.ok && st_resp.status.map(|s| s.active).unwrap_or(false) {
+            let abs_cfg = fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
+            match ipc::send_request(
+                sock_path,
+                &IpcRequest::Reload {
+                    config_path: Some(abs_cfg.to_string_lossy().to_string()),
+                    allow_empty: false,
+                },
+            ) {
+                Ok(r) if r.ok => println!("[AUTO-RELOAD] {}", r.message),
+                Ok(r) => eprintln!("[WARN] 自动热重载失败: {}", r.message),
+                Err(e) => eprintln!("[WARN] 自动热重载失败: {}", e),
+            }
+        }
+    }
+}
+
+fn cmd_test(args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_cli_config_path(args)?;
+    let targets = positional_args(args, &["--config"]);
+    if targets.is_empty() {
+        return Err("请提供要测试的网址、域名或 IP，例如: ppnet test https://api.github.com".to_string());
+    }
+    let cfg = Config::load(&cfg_path)?;
+    let matcher = cfg.build_matcher();
+
+    for t in &targets {
+        match matcher.match_input(t) {
+            Ok(Some(rule)) => println!("  [ALLOW] {}  (命中规则: {})", t, rule),
+            Ok(None) => println!("  [BLOCK] {}", t),
+            Err(e) => println!("  [ERROR] {}  ({})", t, e),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_logs(args: &[String]) -> Result<(), String> {
+    let log_path = Path::new(install::LOG_FILE_PATH);
+    if !log_path.exists() {
+        return Err(format!("日志文件 {} 尚不存在（守护进程可能尚未安装）", log_path.display()));
+    }
+    let lines = extract_flag_value(args, "-n")?.unwrap_or_else(|| "50".to_string());
+    let follow = has_flag(args, "-f");
+
+    let mut cmd = Command::new("/usr/bin/tail");
+    cmd.args(["-n", &lines]);
+    if follow {
+        cmd.arg("-f");
+    }
+    cmd.arg(log_path);
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("读取日志失败: {}", e))?;
+    if !status.success() {
+        return Err("tail 命令执行失败".to_string());
+    }
+    Ok(())
+}
+
+fn cmd_install(args: &[String]) -> Result<(), String> {
+    let user = extract_flag_value(args, "--user")?;
+    install::install(user.as_deref())
+}
+
+fn cmd_uninstall(_args: &[String]) -> Result<(), String> {
+    install::uninstall()
+}
+
+fn cmd_update(args: &[String]) -> Result<(), String> {
+    let repo = extract_flag_value(args, "--repo")?
+        .or_else(|| env::var("PPNET_REPO").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| update::DEFAULT_REPO.to_string());
+    let target_version = extract_flag_value(args, "--version")?;
+    let force = has_flag(args, "--force");
+    let auto_off = has_flag(args, "--auto-off");
+    let token = extract_flag_value(args, "--token")?
+        .or_else(|| env::var("GITHUB_TOKEN").ok().filter(|s| !s.trim().is_empty()));
+    let user = extract_flag_value(args, "--user")?;
+
+    update::run_update(update::UpdateOptions {
+        repo,
+        target_version,
+        force,
+        auto_off,
+        token,
+        user,
+    })
+}
+
+fn cmd_recover(args: &[String]) -> Result<(), String> {
+    let force_dhcp = has_flag(args, "--force-dhcp");
+    install::recover(force_dhcp)
+}
+
+fn cmd_daemon(args: &[String]) -> Result<(), String> {
+    let socket_path = extract_flag_value(args, "--socket")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
+    let state_path = extract_flag_value(args, "--state")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_PATH));
+    let default_config_path = extract_flag_value(args, "--default-config")?.map(PathBuf::from);
+    let owner_uid = extract_flag_value(args, "--owner-uid")?
+        .map(|s| s.parse::<u32>().map_err(|_| format!("无效 --owner-uid: {}", s)))
+        .transpose()?;
+    let owner_gid = extract_flag_value(args, "--owner-gid")?
+        .map(|s| s.parse::<u32>().map_err(|_| format!("无效 --owner-gid: {}", s)))
+        .transpose()?;
+
+    daemon::run_daemon(DaemonOptions {
+        socket_path,
+        state_path,
+        default_config_path,
+        owner_uid,
+        owner_gid,
+    })
+}

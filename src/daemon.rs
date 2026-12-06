@@ -1,0 +1,801 @@
+use crate::config::Config;
+use crate::dns_server::{DnsRuntimeConfig, DnsServer, OnAllowedIps};
+use crate::dns_wire::resolve_domain_direct;
+use crate::ipc::{DaemonStatus, IpcRequest, IpcResponse};
+use crate::macos_net;
+use crate::pf;
+use crate::state::{DnsBackup, PersistedState};
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn chown(path: *const std::ffi::c_char, owner: u32, group: u32) -> i32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+pub fn current_euid() -> u32 {
+    unsafe { geteuid() }
+}
+
+pub fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    let cpath = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| format!("路径包含非法空字节: {}", path.display()))?;
+    let rc = unsafe { chown(cpath.as_ptr(), uid, gid) };
+    if rc != 0 {
+        return Err(format!(
+            "修改 {} 所有权 ({}:{}) 失败: {}",
+            path.display(),
+            uid,
+            gid,
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub struct DaemonOptions {
+    pub socket_path: PathBuf,
+    pub state_path: PathBuf,
+    pub default_config_path: Option<PathBuf>,
+    pub owner_uid: Option<u32>,
+    pub owner_gid: Option<u32>,
+}
+
+struct ActiveSession {
+    config_path: PathBuf,
+    config: Config,
+    upstreams: Vec<IpAddr>,
+    dns_backups: Vec<DnsBackup>,
+    pf_token: Option<String>,
+    dns_server: DnsServer,
+    allowed_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    refresh_stop: Arc<AtomicBool>,
+    refresh_handle: Option<JoinHandle<()>>,
+}
+
+impl ActiveSession {
+    fn stop_refresh_thread(&mut self) {
+        self.refresh_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.refresh_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct DaemonController {
+    opts: DaemonOptions,
+    started_at: Instant,
+    session: Option<ActiveSession>,
+}
+
+impl DaemonController {
+    fn new(opts: DaemonOptions) -> Self {
+        Self {
+            opts,
+            started_at: Instant::now(),
+            session: None,
+        }
+    }
+
+    fn recover_stale_state_on_startup(&mut self) {
+        match PersistedState::load(&self.opts.state_path) {
+            Ok(Some(st)) if st.active => {
+                eprintln!(
+                    "[ppnet] 检测到上次异常退出遗留的活跃状态 (persist_on_boot={}, config={})",
+                    st.persist_on_boot, st.config_path
+                );
+                // Always restore original DNS & clear stale PF rules first so state is clean
+                if !st.dns_backups.is_empty() {
+                    let warnings = macos_net::restore_all_dns(&st.dns_backups);
+                    for w in warnings {
+                        eprintln!("[ppnet] WARN {}", w);
+                    }
+                }
+                let _ = pf::flush_anchor();
+                if let Some(tok) = &st.pf_token {
+                    let _ = pf::release_pf_token(tok);
+                }
+                macos_net::flush_dns_cache();
+                let _ = PersistedState::clear(&self.opts.state_path);
+
+                if st.persist_on_boot && !st.config_path.is_empty() {
+                    let path = PathBuf::from(&st.config_path);
+                    if path.exists() {
+                        eprintln!("[ppnet] persist_on_boot=true，正在自动恢复开启白名单...");
+                        let resp = self.handle_on(Some(st.config_path), false);
+                        if !resp.ok {
+                            eprintln!("[ppnet] WARN 开机自动恢复失败: {}", resp.message);
+                        }
+                    }
+                } else {
+                    eprintln!("[ppnet] 已自动恢复正常网络配置。");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[ppnet] WARN 读取历史状态文件失败: {}", e);
+            }
+        }
+    }
+
+    fn resolve_config_path(&self, requested: Option<String>) -> Result<PathBuf, String> {
+        if let Some(p) = requested {
+            if !p.trim().is_empty() {
+                return Ok(PathBuf::from(p));
+            }
+        }
+        if let Some(ref s) = self.session {
+            return Ok(s.config_path.clone());
+        }
+        if let Some(ref def) = self.opts.default_config_path {
+            return Ok(def.clone());
+        }
+        Err("未指定配置文件路径，请通过 `ppnet on --config <path>` 指定".to_string())
+    }
+
+    fn handle_request(&mut self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Ping => IpcResponse::ok("pong", None),
+            IpcRequest::Status => IpcResponse::ok("ok", Some(self.build_status())),
+            IpcRequest::On {
+                config_path,
+                allow_empty,
+            } => self.handle_on(config_path, allow_empty),
+            IpcRequest::Off => self.handle_off(),
+            IpcRequest::Reload {
+                config_path,
+                allow_empty,
+            } => self.handle_reload(config_path, allow_empty),
+        }
+    }
+
+    fn handle_on(&mut self, config_path: Option<String>, allow_empty: bool) -> IpcResponse {
+        if self.session.is_some() {
+            // Already active -> seamlessly hot-reload without corrupting saved original DNS!
+            let mut resp = self.handle_reload(config_path, allow_empty);
+            if resp.ok {
+                resp.message = format!("ppnet 已处于开启状态，已重新加载配置（{}）", resp.message);
+            }
+            return resp;
+        }
+
+        let cfg_path = match self.resolve_config_path(config_path) {
+            Ok(p) => p,
+            Err(e) => return IpcResponse::err(e),
+        };
+        let cfg = match Config::load(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return IpcResponse::err(e),
+        };
+        if cfg.rules.is_empty() && !allow_empty {
+            return IpcResponse::err(format!(
+                "配置文件 {} 的白名单为空！为防止彻底断网已阻止开启（如确认需要彻底断网，请加 --allow-empty）",
+                cfg_path.display()
+            ));
+        }
+
+        // 1. Detect upstream DNS BEFORE touching macOS DNS settings
+        let upstreams = macos_net::detect_upstream_dns(&cfg.settings.fallback_dns);
+        if upstreams.is_empty() {
+            return IpcResponse::err("未检测到任何可用的上游 DNS 服务器，请在 config.yml 中配置 fallback_dns");
+        }
+
+        // 2. Snapshot current macOS network services DNS
+        let dns_backups = match macos_net::snapshot_all_dns() {
+            Ok(b) => b,
+            Err(e) => return IpcResponse::err(e),
+        };
+
+        // 3. Pre-resolve static whitelist domains directly against upstream DNS
+        let static_domains = cfg.static_domains();
+        let pre_resolved = pre_resolve_domains(&static_domains, &upstreams);
+
+        let allowed_ips_set: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
+        {
+            if let Ok(mut guard) = allowed_ips_set.lock() {
+                for &ip in &pre_resolved {
+                    guard.insert(ip);
+                }
+            }
+        }
+
+        // 4. Start local DNS proxy (UDP + TCP)
+        let allowed_ips_cb = Arc::clone(&allowed_ips_set);
+        let on_allowed_ips: OnAllowedIps = Arc::new(move |domain: &str, ips: &[IpAddr]| {
+            let mut newly_added = Vec::new();
+            if let Ok(mut guard) = allowed_ips_cb.lock() {
+                for &ip in ips {
+                    if guard.insert(ip) {
+                        newly_added.push(ip);
+                    }
+                }
+            }
+            if !newly_added.is_empty() {
+                if let Err(e) = pf::add_table_ips(pf::PF_TABLE_ALLOWED, &newly_added) {
+                    eprintln!(
+                        "[ppnet] WARN 动态放行 {} IP {:?} 到 PF 失败: {}",
+                        domain, newly_added, e
+                    );
+                } else {
+                    eprintln!(
+                        "[ppnet] ALLOW dns {} -> +{:?}",
+                        domain, newly_added
+                    );
+                }
+            }
+        });
+
+        let runtime_cfg = DnsRuntimeConfig {
+            matcher: cfg.build_matcher(),
+            upstreams: upstreams.clone(),
+            block_rcode: cfg.settings.dns_block_rcode,
+        };
+
+        let mut dns_server = match DnsServer::start(
+            cfg.settings.dns_listen,
+            runtime_cfg,
+            Arc::clone(&on_allowed_ips),
+        ) {
+            Ok(s) => s,
+            Err(e) => return IpcResponse::err(e),
+        };
+
+        // 5. Ensure PF anchor is wired into /etc/pf.conf, enable PF, and load rules + tables
+        if let Err(e) = pf::ensure_pf_conf_anchor() {
+            dns_server.stop();
+            return IpcResponse::err(e);
+        }
+
+        let pf_token = match pf::enable_pf() {
+            Ok(t) => t,
+            Err(e) => {
+                dns_server.stop();
+                return IpcResponse::err(e);
+            }
+        };
+
+        let rollback_pf_and_dns = |dns_srv: &mut DnsServer, tok: &Option<String>, state_path: &Path| {
+            let _ = pf::flush_anchor();
+            if let Some(t) = tok {
+                let _ = pf::release_pf_token(t);
+            }
+            dns_srv.stop();
+            let _ = PersistedState::clear(state_path);
+        };
+
+        if let Err(e) = pf::load_anchor_rules(&cfg.settings) {
+            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+            return IpcResponse::err(e);
+        }
+
+        let upstream_strs: Vec<String> = upstreams.iter().map(|ip| ip.to_string()).collect();
+        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_DNS_UPSTREAM, &upstream_strs) {
+            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+            return IpcResponse::err(e);
+        }
+
+        let mut allowed_entries = cfg.static_ips_and_cidrs();
+        for ip in &pre_resolved {
+            allowed_entries.push(ip.to_string());
+        }
+        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_ALLOWED, &allowed_entries) {
+            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+            return IpcResponse::err(e);
+        }
+
+        // 6. Persist recovery state BEFORE modifying macOS system DNS
+        let persisted = PersistedState {
+            active: true,
+            config_path: cfg_path.to_string_lossy().to_string(),
+            pf_token: pf_token.clone(),
+            persist_on_boot: cfg.settings.persist_on_boot,
+            dns_backups: dns_backups.clone(),
+        };
+        if let Err(e) = persisted.save(&self.opts.state_path) {
+            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+            return IpcResponse::err(e);
+        }
+
+        // 7. Switch macOS active network services' DNS to local DNS proxy IP
+        let local_dns_ip = cfg.settings.dns_listen.ip().to_string();
+        if let Err(e) = macos_net::switch_all_dns_to_local(&dns_backups, &local_dns_ip) {
+            rollback_pf_and_dns(&mut dns_server, &pf_token, &self.opts.state_path);
+            return IpcResponse::err(e);
+        }
+
+        // 8. Optionally flush existing PF states and flush macOS DNS cache
+        if cfg.settings.kill_existing_connections {
+            if let Err(e) = pf::flush_states() {
+                eprintln!("[ppnet] WARN 清理旧连接状态失败: {}", e);
+            }
+        }
+        macos_net::flush_dns_cache();
+
+        // 9. Spawn periodic refresh thread for static domains
+        let refresh_stop = Arc::new(AtomicBool::new(false));
+        let refresh_handle = spawn_refresh_thread(
+            cfg.settings.refresh_interval_secs,
+            static_domains,
+            upstreams.clone(),
+            Arc::clone(&allowed_ips_set),
+            Arc::clone(&refresh_stop),
+        );
+
+        let (d_cnt, w_cnt, ip_cnt) = cfg.rule_counts();
+        let pre_cnt = pre_resolved.len();
+        let svc_cnt = dns_backups.len();
+
+        self.session = Some(ActiveSession {
+            config_path: cfg_path.clone(),
+            config: cfg,
+            upstreams,
+            dns_backups,
+            pf_token,
+            dns_server,
+            allowed_ips: allowed_ips_set,
+            refresh_stop,
+            refresh_handle,
+        });
+
+        eprintln!(
+            "[ppnet] ON: config={} rules=(domain:{}, wildcard:{}, ip/cidr:{}) pre_resolved_ips={} services={}",
+            cfg_path.display(),
+            d_cnt,
+            w_cnt,
+            ip_cnt,
+            pre_cnt,
+            svc_cnt
+        );
+
+        IpcResponse::ok(
+            format!(
+                "ppnet 白名单拦截已开启（域名 {} 条，通配符 {} 条，IP/CIDR {} 条，预解析 IP {} 个，已接管 {} 个网络服务）",
+                d_cnt, w_cnt, ip_cnt, pre_cnt, svc_cnt
+            ),
+            Some(self.build_status()),
+        )
+    }
+
+    fn handle_reload(&mut self, config_path: Option<String>, allow_empty: bool) -> IpcResponse {
+        if self.session.is_none() {
+            return IpcResponse::err("ppnet 当前未开启，请先运行 `ppnet on`");
+        }
+
+        let cfg_path = match self.resolve_config_path(config_path) {
+            Ok(p) => p,
+            Err(e) => return IpcResponse::err(e),
+        };
+        let cfg = match Config::load(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return IpcResponse::err(e),
+        };
+        if cfg.rules.is_empty() && !allow_empty {
+            return IpcResponse::err(format!(
+                "配置文件 {} 的白名单为空，拒绝重载（如需空表请加 --allow-empty）",
+                cfg_path.display()
+            ));
+        }
+
+        // If listen address changed, do a clean full off + on cycle
+        let listen_changed = self
+            .session
+            .as_ref()
+            .map(|s| s.dns_server.listen_addr() != cfg.settings.dns_listen)
+            .unwrap_or(false);
+        if listen_changed {
+            let _ = self.handle_off();
+            return self.handle_on(Some(cfg_path.to_string_lossy().to_string()), allow_empty);
+        }
+
+        let session = self.session.as_mut().unwrap();
+        session.stop_refresh_thread();
+
+        // Merge original detected upstreams (non-loopback) with new fallback_dns
+        let mut new_upstreams = Vec::new();
+        let mut seen = HashSet::new();
+        for &ip in &session.upstreams {
+            if !ip.is_loopback() && seen.insert(ip) {
+                new_upstreams.push(ip);
+            }
+        }
+        for &fb in &cfg.settings.fallback_dns {
+            if !fb.is_loopback() && seen.insert(fb) {
+                new_upstreams.push(fb);
+            }
+        }
+
+        let static_domains = cfg.static_domains();
+        let pre_resolved = pre_resolve_domains(&static_domains, &new_upstreams);
+
+        if let Err(e) = pf::load_anchor_rules(&cfg.settings) {
+            return IpcResponse::err(format!("重载 PF 规则失败: {}", e));
+        }
+
+        let upstream_strs: Vec<String> = new_upstreams.iter().map(|ip| ip.to_string()).collect();
+        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_DNS_UPSTREAM, &upstream_strs) {
+            return IpcResponse::err(format!("更新 PF 上游 DNS 表失败: {}", e));
+        }
+
+        let mut allowed_entries = cfg.static_ips_and_cidrs();
+        for ip in &pre_resolved {
+            allowed_entries.push(ip.to_string());
+        }
+        if let Err(e) = pf::replace_table_entries(pf::PF_TABLE_ALLOWED, &allowed_entries) {
+            return IpcResponse::err(format!("更新 PF 白名单表失败: {}", e));
+        }
+
+        if let Ok(mut guard) = session.allowed_ips.lock() {
+            guard.clear();
+            for &ip in &pre_resolved {
+                guard.insert(ip);
+            }
+        }
+
+        session.dns_server.update_runtime(DnsRuntimeConfig {
+            matcher: cfg.build_matcher(),
+            upstreams: new_upstreams.clone(),
+            block_rcode: cfg.settings.dns_block_rcode,
+        });
+
+        let refresh_stop = Arc::new(AtomicBool::new(false));
+        let refresh_handle = spawn_refresh_thread(
+            cfg.settings.refresh_interval_secs,
+            static_domains,
+            new_upstreams.clone(),
+            Arc::clone(&session.allowed_ips),
+            Arc::clone(&refresh_stop),
+        );
+
+        let (d_cnt, w_cnt, ip_cnt) = cfg.rule_counts();
+        session.config_path = cfg_path.clone();
+        session.config = cfg;
+        session.upstreams = new_upstreams;
+        session.refresh_stop = refresh_stop;
+        session.refresh_handle = refresh_handle;
+
+        // Update persisted metadata
+        let persisted = PersistedState {
+            active: true,
+            config_path: session.config_path.to_string_lossy().to_string(),
+            pf_token: session.pf_token.clone(),
+            persist_on_boot: session.config.settings.persist_on_boot,
+            dns_backups: session.dns_backups.clone(),
+        };
+        let _ = persisted.save(&self.opts.state_path);
+
+        if session.config.settings.kill_existing_connections {
+            let _ = pf::flush_states();
+        }
+        macos_net::flush_dns_cache();
+
+        eprintln!(
+            "[ppnet] RELOAD: config={} rules=(domain:{}, wildcard:{}, ip/cidr:{})",
+            cfg_path.display(),
+            d_cnt,
+            w_cnt,
+            ip_cnt
+        );
+
+        IpcResponse::ok(
+            format!(
+                "已热重载白名单（域名 {} 条，通配符 {} 条，IP/CIDR {} 条）",
+                d_cnt, w_cnt, ip_cnt
+            ),
+            Some(self.build_status()),
+        )
+    }
+
+    fn handle_off(&mut self) -> IpcResponse {
+        let mut session = match self.session.take() {
+            Some(s) => s,
+            None => {
+                // Defensive cleanup in case stale state exists
+                let _ = pf::flush_anchor();
+                let _ = PersistedState::clear(&self.opts.state_path);
+                return IpcResponse::ok("ppnet 当前已是关闭状态，网络正常", Some(self.build_status()));
+            }
+        };
+
+        session.stop_refresh_thread();
+
+        let mut warnings = macos_net::restore_all_dns(&session.dns_backups);
+
+        if let Err(e) = pf::flush_anchor() {
+            warnings.push(format!("清理 PF anchor 失败: {}", e));
+        }
+        if let Some(ref token) = session.pf_token {
+            if let Err(e) = pf::release_pf_token(token) {
+                warnings.push(format!("释放 PF token 失败: {}", e));
+            }
+        }
+
+        session.dns_server.stop();
+        macos_net::flush_dns_cache();
+
+        if let Err(e) = PersistedState::clear(&self.opts.state_path) {
+            warnings.push(e);
+        }
+
+        eprintln!("[ppnet] OFF: restored {} services", session.dns_backups.len());
+
+        let msg = if warnings.is_empty() {
+            format!(
+                "ppnet 已关闭，已恢复 {} 个网络服务的原始 DNS 并清空防火墙规则",
+                session.dns_backups.len()
+            )
+        } else {
+            format!(
+                "ppnet 已关闭，但有警告: {}",
+                warnings.join("; ")
+            )
+        };
+        IpcResponse::ok(msg, Some(self.build_status()))
+    }
+
+    fn build_status(&self) -> DaemonStatus {
+        let pid = std::process::id();
+        let uptime_secs = self.started_at.elapsed().as_secs();
+
+        if let Some(ref s) = self.session {
+            let (d, w, i) = s.config.rule_counts();
+            let allowed_ips_count = s.allowed_ips.lock().map(|g| g.len()).unwrap_or(0);
+            let stats = s.dns_server.stats_snapshot();
+            DaemonStatus {
+                active: true,
+                pid,
+                uptime_secs,
+                config_path: s.config_path.to_string_lossy().to_string(),
+                rules_domains: d,
+                rules_wildcards: w,
+                rules_ips: i,
+                allowed_ips_count,
+                allow_lan: s.config.settings.allow_lan,
+                block_policy: s.config.settings.block_policy.as_str().to_string(),
+                dns_listen: s.config.settings.dns_listen.to_string(),
+                upstreams: s.upstreams.iter().map(|ip| ip.to_string()).collect(),
+                services: s.dns_backups.iter().map(|b| b.service.clone()).collect(),
+                dns_total: stats.total,
+                dns_allowed: stats.allowed,
+                dns_blocked: stats.blocked,
+                recent_blocked: stats
+                    .recent_blocked
+                    .into_iter()
+                    .rev()
+                    .take(15)
+                    .map(|(_, dom)| dom)
+                    .collect(),
+                recent_allowed: stats
+                    .recent_allowed
+                    .into_iter()
+                    .rev()
+                    .take(10)
+                    .map(|(_, dom)| dom)
+                    .collect(),
+            }
+        } else {
+            DaemonStatus {
+                active: false,
+                pid,
+                uptime_secs,
+                config_path: self
+                    .opts
+                    .default_config_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                ..DaemonStatus::default()
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(ref s) = self.session {
+            if !s.config.settings.persist_on_boot {
+                eprintln!("[ppnet] 收到停止信号，正在自动关闭拦截并恢复网络...");
+                let _ = self.handle_off();
+            } else {
+                eprintln!("[ppnet] 收到停止信号，persist_on_boot=true，停止本地监听...");
+                if let Some(mut sess) = self.session.take() {
+                    sess.stop_refresh_thread();
+                    sess.dns_server.stop();
+                }
+            }
+        }
+    }
+}
+
+pub fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
+    if current_euid() != 0 {
+        return Err("ppnet daemon 必须以 root 权限运行（通常由 macOS LaunchDaemon 启动）".to_string());
+    }
+
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+
+    if let Some(parent) = opts.socket_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建 socket 目录 {} 失败: {}", parent.display(), e))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+    }
+    if opts.socket_path.exists() {
+        let _ = fs::remove_file(&opts.socket_path);
+    }
+
+    let listener = UnixListener::bind(&opts.socket_path)
+        .map_err(|e| format!("绑定 Unix socket {} 失败: {}", opts.socket_path.display(), e))?;
+
+    if let (Some(uid), Some(gid)) = (opts.owner_uid, opts.owner_gid) {
+        chown_path(&opts.socket_path, uid, gid)?;
+        fs::set_permissions(&opts.socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 socket 权限失败: {}", e))?;
+    } else {
+        fs::set_permissions(&opts.socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 socket 权限失败: {}", e))?;
+    }
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("设置 UnixListener 非阻塞失败: {}", e))?;
+
+    let socket_path_cleanup = opts.socket_path.clone();
+    let mut controller = DaemonController::new(opts);
+    controller.recover_stale_state_on_startup();
+
+    eprintln!(
+        "[ppnet] 常驻守护进程已启动 (pid={}, socket={})",
+        std::process::id(),
+        socket_path_cleanup.display()
+    );
+
+    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                handle_ipc_client(stream, &mut controller);
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => {
+                eprintln!("[ppnet] WARN accept socket 错误: {}", e);
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    controller.shutdown();
+    let _ = fs::remove_file(&socket_path_cleanup);
+    eprintln!("[ppnet] 守护进程已退出。");
+    Ok(())
+}
+
+fn handle_ipc_client(mut stream: UnixStream, controller: &mut DaemonController) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut line = String::new();
+    let read_res = {
+        let mut reader = BufReader::new(&stream);
+        reader.read_line(&mut line)
+    };
+
+    let response = match read_res {
+        Ok(0) => return,
+        Ok(_) => match IpcRequest::from_json(line.trim()) {
+            Ok(req) => controller.handle_request(req),
+            Err(e) => IpcResponse::err(e),
+        },
+        Err(e) => IpcResponse::err(format!("读取 IPC 请求失败: {}", e)),
+    };
+
+    let payload = response.to_json_line();
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+}
+
+fn pre_resolve_domains(domains: &[String], upstreams: &[IpAddr]) -> Vec<IpAddr> {
+    if domains.is_empty() || upstreams.is_empty() {
+        return Vec::new();
+    }
+
+    // Parallel bounded resolution (up to 8 threads) so startup stays snappy
+    let queue = Arc::new(Mutex::new(domains.to_vec()));
+    let results = Arc::new(Mutex::new(HashSet::new()));
+    let worker_count = domains.len().min(8);
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for _ in 0..worker_count {
+        let q = Arc::clone(&queue);
+        let res = Arc::clone(&results);
+        let ups = upstreams.to_vec();
+        handles.push(thread::spawn(move || loop {
+            let next = q.lock().ok().and_then(|mut g| g.pop());
+            let Some(domain) = next else {
+                break;
+            };
+            let ips = resolve_domain_direct(&domain, &ups);
+            if !ips.is_empty() {
+                if let Ok(mut guard) = res.lock() {
+                    for ip in ips {
+                        guard.insert(ip);
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    results
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+fn spawn_refresh_thread(
+    interval_secs: u64,
+    domains: Vec<String>,
+    upstreams: Vec<IpAddr>,
+    allowed_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    if interval_secs == 0 || domains.is_empty() {
+        return None;
+    }
+    thread::Builder::new()
+        .name("ppnet-dns-refresh".to_string())
+        .spawn(move || {
+            let sleep_step = Duration::from_millis(500);
+            let mut elapsed = Duration::ZERO;
+            let interval = Duration::from_secs(interval_secs);
+
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(sleep_step);
+                elapsed += sleep_step;
+                if elapsed < interval {
+                    continue;
+                }
+                elapsed = Duration::ZERO;
+
+                let resolved = pre_resolve_domains(&domains, &upstreams);
+                let mut newly_added = Vec::new();
+                if let Ok(mut guard) = allowed_ips.lock() {
+                    for ip in resolved {
+                        if guard.insert(ip) {
+                            newly_added.push(ip);
+                        }
+                    }
+                }
+                if !newly_added.is_empty() {
+                    if let Err(e) = pf::add_table_ips(pf::PF_TABLE_ALLOWED, &newly_added) {
+                        eprintln!("[ppnet] WARN 定时刷新 PF IP 失败: {}", e);
+                    }
+                }
+            }
+        })
+        .ok()
+}
