@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::daemon::current_euid;
 use crate::ipc::{self, IpcRequest, DEFAULT_SOCKET_PATH};
 use crate::state::parse_json;
@@ -9,35 +10,80 @@ use std::process::Command;
 pub const DEFAULT_REPO: &str = "xiaomeipp/ppnet";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Built-in GitHub download mirrors used as fallback when direct access fails (no API required).
+pub const DEFAULT_FALLBACK_MIRRORS: &[&str] = &[
+    "https://ghfast.top",
+    "https://gh-proxy.com",
+    "https://ghproxy.net",
+];
+
 pub struct UpdateOptions {
     pub repo: String,
     pub target_version: Option<String>,
     pub force: bool,
     pub auto_off: bool,
+    pub mirror: Option<String>,
+    pub proxy: Option<String>,
     pub token: Option<String>,
     pub user: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ReleaseAsset {
-    name: String,
-    api_url: String,
-    browser_download_url: String,
+struct ResolvedRelease {
+    tag_name: String,
+    archive_name: String,
+    archive_url: String,
+    archive_use_api_octet: bool,
+    expected_sha256: Option<String>,
+    source_label: String,
 }
 
 #[derive(Debug, Clone)]
-struct ReleaseInfo {
-    tag_name: String,
-    assets: Vec<ReleaseAsset>,
+enum DownloadSource {
+    Direct,
+    Mirror(String),
 }
 
-pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
+impl DownloadSource {
+    fn label(&self) -> String {
+        match self {
+            DownloadSource::Direct => "GitHub 直连".to_string(),
+            DownloadSource::Mirror(m) => format!("镜像 {}", m),
+        }
+    }
+
+    fn format_url(&self, raw_github_url: &str) -> String {
+        match self {
+            DownloadSource::Direct => raw_github_url.to_string(),
+            DownloadSource::Mirror(m) => apply_mirror(m, raw_github_url),
+        }
+    }
+}
+
+pub fn apply_mirror(mirror: &str, url: &str) -> String {
+    let m = mirror.trim();
+    if m.contains("{url}") {
+        m.replace("{url}", url)
+    } else {
+        format!("{}/{}", m.trim_end_matches('/'), url)
+    }
+}
+
+pub fn run_update(mut opts: UpdateOptions) -> Result<(), String> {
     if current_euid() != 0 {
         return Err("更新系统常驻服务需要 root 权限，请运行: sudo ppnet update".to_string());
     }
 
     let target_user = resolve_update_user(opts.user.as_deref())?;
     let target_triple = current_target_triple()?;
+
+    // If --mirror / PPNET_MIRROR not specified, check target user's ~/.ppnet/config.yml
+    if opts.mirror.is_none() {
+        let user_cfg = resolve_user_config_path(&target_user);
+        if let Ok(cfg) = Config::load(&user_cfg) {
+            opts.mirror = cfg.settings.update_mirror;
+        }
+    }
 
     // Check if ppnet is currently ON
     let sock = Path::new(DEFAULT_SOCKET_PATH);
@@ -89,6 +135,37 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     result
 }
 
+fn build_source_plan(mirror_opt: Option<&str>, has_token: bool) -> Vec<DownloadSource> {
+    if has_token {
+        // Private repo tokens must talk to GitHub directly
+        return vec![DownloadSource::Direct];
+    }
+
+    let mut plan = Vec::new();
+    match mirror_opt.map(|s| s.trim()) {
+        Some(m) if m.eq_ignore_ascii_case("none") || m.eq_ignore_ascii_case("direct") => {
+            plan.push(DownloadSource::Direct);
+        }
+        Some(m) if !m.is_empty() && !m.eq_ignore_ascii_case("auto") => {
+            plan.push(DownloadSource::Mirror(m.to_string()));
+            for &fb in DEFAULT_FALLBACK_MIRRORS {
+                if fb.trim_end_matches('/') != m.trim_end_matches('/') {
+                    plan.push(DownloadSource::Mirror(fb.to_string()));
+                }
+            }
+            plan.push(DownloadSource::Direct);
+        }
+        _ => {
+            // Auto mode: try direct first, then seamlessly fall back to mirrors
+            plan.push(DownloadSource::Direct);
+            for &fb in DEFAULT_FALLBACK_MIRRORS {
+                plan.push(DownloadSource::Mirror(fb.to_string()));
+            }
+        }
+    }
+    plan
+}
+
 fn perform_update(
     opts: &UpdateOptions,
     target_user: &str,
@@ -100,47 +177,70 @@ fn perform_update(
         opts.repo, CURRENT_VERSION, target_triple
     );
 
-    let release = fetch_release_info(&opts.repo, opts.target_version.as_deref(), opts.token.as_deref())
-        .map_err(|e| {
-            if active_without_auto_off {
-                format!(
-                    "{}\n提示: 检测到 ppnet 当前处于开启状态，可能拦截了 GitHub 访问。\n请先运行 `ppnet off` 再更新，或直接使用 `sudo ppnet update --auto-off`。",
-                    e
-                )
-            } else {
-                e
+    let sources = build_source_plan(opts.mirror.as_deref(), opts.token.is_some());
+    let mut errors = Vec::new();
+    let mut resolved: Option<ResolvedRelease> = None;
+
+    for src in &sources {
+        println!("  尝试来源: {} ...", src.label());
+        let attempt = if opts.token.is_some() {
+            resolve_via_github_api(
+                &opts.repo,
+                opts.target_version.as_deref(),
+                target_triple,
+                opts.token.as_deref(),
+                opts.proxy.as_deref(),
+            )
+        } else {
+            resolve_via_checksums(
+                &opts.repo,
+                opts.target_version.as_deref(),
+                target_triple,
+                src,
+                opts.proxy.as_deref(),
+            )
+        };
+
+        match attempt {
+            Ok(info) => {
+                resolved = Some(info);
+                break;
             }
-        })?;
+            Err(e) => {
+                eprintln!("  [跳过] {}: {}", src.label(), e);
+                errors.push(format!("{}: {}", src.label(), e));
+            }
+        }
+    }
+
+    let release = match resolved {
+        Some(r) => r,
+        None => {
+            let mut msg = format!("所有下载源均失败:\n  - {}", errors.join("\n  - "));
+            if active_without_auto_off {
+                msg.push_str("\n提示: 检测到 ppnet 当前处于开启状态，请先 `ppnet off` 或使用 `sudo ppnet update --auto-off`。");
+            } else {
+                msg.push_str("\n提示: 可通过 `--mirror https://你的镜像地址` 或 `--proxy http://127.0.0.1:7890` 指定更新通道。");
+            }
+            return Err(msg);
+        }
+    };
 
     let remote_ver = normalize_version(&release.tag_name);
     let local_ver = normalize_version(CURRENT_VERSION);
 
     if !opts.force && remote_ver == local_ver {
-        println!("当前已是最新版本 (v{})，无需更新。（如需强制重装请加 --force）", local_ver);
+        println!(
+            "当前已是最新版本 (v{})，无需更新。（如需强制重装请加 --force）",
+            local_ver
+        );
         return Ok(());
     }
 
     println!(
-        "发现目标版本: {} (当前: v{})",
-        release.tag_name, local_ver
+        "发现目标版本: {} (当前: v{}, 来源: {})",
+        release.tag_name, local_ver, release.source_label
     );
-
-    let archive_name = format!("ppnet-{}-{}.tar.gz", release.tag_name, target_triple);
-    let archive_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == archive_name)
-        .ok_or_else(|| {
-            let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
-            format!(
-                "Release {} 中未找到适配当前架构的文件 '{}'（现有文件: {}）",
-                release.tag_name,
-                archive_name,
-                if names.is_empty() { "无".to_string() } else { names.join(", ") }
-            )
-        })?;
-
-    let checksums_asset = release.assets.iter().find(|a| a.name == "checksums.txt");
 
     // Prepare isolated temporary directory
     let tmp_dir = std::env::temp_dir().join(format!("ppnet-update-{}", std::process::id()));
@@ -152,9 +252,9 @@ fn perform_update(
 
     let work_res = download_verify_and_install(
         &tmp_dir,
-        archive_asset,
-        checksums_asset,
+        &release,
         opts.token.as_deref(),
+        opts.proxy.as_deref(),
         target_user,
     );
 
@@ -165,36 +265,166 @@ fn perform_update(
     Ok(())
 }
 
+/// Resolves latest (or pinned) release directly via checksums.txt without touching api.github.com.
+/// Works identically for both direct GitHub and GitHub download mirrors!
+fn resolve_via_checksums(
+    repo: &str,
+    target_version: Option<&str>,
+    target_triple: &str,
+    source: &DownloadSource,
+    proxy: Option<&str>,
+) -> Result<ResolvedRelease, String> {
+    let raw_checksums_url = match target_version {
+        Some(v) => {
+            let tag = normalize_tag(v);
+            format!(
+                "https://github.com/{}/releases/download/{}/checksums.txt",
+                repo, tag
+            )
+        }
+        None => format!(
+            "https://github.com/{}/releases/latest/download/checksums.txt",
+            repo
+        ),
+    };
+
+    let fetch_url = source.format_url(&raw_checksums_url);
+    let checksums_text = curl_get_text(&fetch_url, None, proxy, 8, 20)?;
+
+    let (tag_name, archive_name, expected_sha256) =
+        parse_release_from_checksums(&checksums_text, target_triple, target_version).ok_or_else(
+            || {
+                format!(
+                    "checksums.txt 内容异常或不包含 {} 架构包",
+                    target_triple
+                )
+            },
+        )?;
+
+    let raw_archive_url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        repo, tag_name, archive_name
+    );
+
+    Ok(ResolvedRelease {
+        tag_name,
+        archive_name,
+        archive_url: source.format_url(&raw_archive_url),
+        archive_use_api_octet: false,
+        expected_sha256: Some(expected_sha256),
+        source_label: source.label(),
+    })
+}
+
+/// Resolves release via GitHub API (used when GITHUB_TOKEN is provided, supporting private repos).
+fn resolve_via_github_api(
+    repo: &str,
+    target_version: Option<&str>,
+    target_triple: &str,
+    token: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<ResolvedRelease, String> {
+    let api_url = match target_version {
+        Some(v) => format!(
+            "https://api.github.com/repos/{}/releases/tags/{}",
+            repo,
+            normalize_tag(v)
+        ),
+        None => format!("https://api.github.com/repos/{}/releases/latest", repo),
+    };
+
+    let body = curl_get_text(&api_url, token, proxy, 10, 30)?;
+    let val = parse_json(&body).map_err(|e| format!("解析 GitHub API 响应失败: {}", e))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "GitHub API 响应根节点不是对象".to_string())?;
+    let tag_name = obj
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "GitHub Release 缺少 tag_name".to_string())?
+        .to_string();
+
+    let archive_name = format!("ppnet-{}-{}.tar.gz", tag_name, target_triple);
+    let assets = obj
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GitHub Release 缺少 assets 列表".to_string())?;
+
+    let mut archive_url = None;
+    let mut checksums_url = None;
+
+    for item in assets {
+        if let Some(m) = item.as_object() {
+            let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let api_u = m.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let dl_u = m
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let chosen = if token.is_some() && !api_u.is_empty() {
+                api_u
+            } else {
+                dl_u
+            };
+            if name == archive_name {
+                archive_url = Some(chosen.to_string());
+            } else if name == "checksums.txt" {
+                checksums_url = Some(chosen.to_string());
+            }
+        }
+    }
+
+    let archive_url = archive_url
+        .ok_or_else(|| format!("Release {} 中未找到 {}", tag_name, archive_name))?;
+
+    let mut expected_sha256 = None;
+    if let Some(cs_u) = checksums_url {
+        if let Ok(cs_txt) = curl_get_text_octet(&cs_u, token, proxy, 10, 20) {
+            if let Some((_, _, hash)) =
+                parse_release_from_checksums(&cs_txt, target_triple, Some(&tag_name))
+            {
+                expected_sha256 = Some(hash);
+            }
+        }
+    }
+
+    Ok(ResolvedRelease {
+        tag_name,
+        archive_name,
+        archive_url,
+        archive_use_api_octet: token.is_some(),
+        expected_sha256,
+        source_label: "GitHub API".to_string(),
+    })
+}
+
 fn download_verify_and_install(
     tmp_dir: &Path,
-    archive_asset: &ReleaseAsset,
-    checksums_asset: Option<&ReleaseAsset>,
+    release: &ResolvedRelease,
     token: Option<&str>,
+    proxy: Option<&str>,
     target_user: &str,
 ) -> Result<(), String> {
-    let archive_path = tmp_dir.join(&archive_asset.name);
-    println!("正在下载 {} ...", archive_asset.name);
-    download_asset(archive_asset, &archive_path, token)?;
+    let archive_path = tmp_dir.join(&release.archive_name);
+    println!("正在下载 {} ...", release.archive_name);
+    curl_download_file(
+        &release.archive_url,
+        &archive_path,
+        token,
+        release.archive_use_api_octet,
+        proxy,
+    )?;
 
-    if let Some(cs_asset) = checksums_asset {
-        let cs_path = tmp_dir.join("checksums.txt");
+    if let Some(ref expected) = release.expected_sha256 {
         println!("正在校验 SHA256...");
-        download_asset(cs_asset, &cs_path, token)?;
-        let cs_content = fs::read_to_string(&cs_path)
-            .map_err(|e| format!("读取 checksums.txt 失败: {}", e))?;
-        let expected = parse_checksum_for_file(&cs_content, &archive_asset.name).ok_or_else(|| {
-            format!("checksums.txt 中未找到 {} 的校验记录", archive_asset.name)
-        })?;
         let actual = compute_sha256(&archive_path)?;
-        if !actual.eq_ignore_ascii_case(&expected) {
+        if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!(
                 "SHA256 校验失败！\n  期望: {}\n  实际: {}",
                 expected, actual
             ));
         }
         println!("  [OK] SHA256 校验通过");
-    } else {
-        println!("  [WARN] Release 未附带 checksums.txt，跳过 SHA256 校验");
     }
 
     let extract_dir = tmp_dir.join("extract");
@@ -213,18 +443,16 @@ fn download_verify_and_install(
     if !tar_out.status.success() {
         return Err(format!(
             "解压 {} 失败: {}",
-            archive_asset.name,
+            release.archive_name,
             String::from_utf8_lossy(&tar_out.stderr).trim()
         ));
     }
 
-    let new_bin = find_ppnet_binary(&extract_dir).ok_or_else(|| {
-        format!("压缩包 {} 中未找到 ppnet 可执行文件", archive_asset.name)
-    })?;
+    let new_bin = find_ppnet_binary(&extract_dir)
+        .ok_or_else(|| format!("压缩包 {} 中未找到 ppnet 可执行文件", release.archive_name))?;
     fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("设置新版可执行权限失败: {}", e))?;
 
-    // Clear quarantine xattr if present
     let _ = Command::new("/usr/bin/xattr")
         .args(["-d", "com.apple.quarantine", new_bin.to_str().unwrap_or("")])
         .output();
@@ -242,6 +470,154 @@ fn download_verify_and_install(
         ));
     }
     Ok(())
+}
+
+fn curl_get_text(
+    url: &str,
+    token: Option<&str>,
+    proxy: Option<&str>,
+    connect_timeout: u64,
+    max_time: u64,
+) -> Result<String, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        &connect_timeout.to_string(),
+        "--max-time",
+        &max_time.to_string(),
+        "-H",
+        &format!("User-Agent: ppnet/{}", CURRENT_VERSION),
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    if let Some(tok) = token {
+        cmd.args([
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            &format!("Authorization: Bearer {}", tok),
+        ]);
+    }
+    cmd.arg(url);
+
+    let out = cmd.output().map_err(|e| format!("执行 curl 失败: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn curl_get_text_octet(
+    url: &str,
+    token: Option<&str>,
+    proxy: Option<&str>,
+    connect_timeout: u64,
+    max_time: u64,
+) -> Result<String, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        &connect_timeout.to_string(),
+        "--max-time",
+        &max_time.to_string(),
+        "-H",
+        &format!("User-Agent: ppnet/{}", CURRENT_VERSION),
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    if let Some(tok) = token {
+        cmd.args([
+            "-H",
+            "Accept: application/octet-stream",
+            "-H",
+            &format!("Authorization: Bearer {}", tok),
+        ]);
+    }
+    cmd.arg(url);
+
+    let out = cmd.output().map_err(|e| format!("执行 curl 失败: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn curl_download_file(
+    url: &str,
+    dest: &Path,
+    token: Option<&str>,
+    use_api_octet: bool,
+    proxy: Option<&str>,
+) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "180",
+        "-H",
+        &format!("User-Agent: ppnet/{}", CURRENT_VERSION),
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["-x", p]);
+    }
+    if let Some(tok) = token {
+        if use_api_octet {
+            cmd.args(["-H", "Accept: application/octet-stream"]);
+        }
+        cmd.args(["-H", &format!("Authorization: Bearer {}", tok)]);
+    }
+    cmd.args(["-o", dest.to_str().unwrap_or(""), url]);
+
+    let out = cmd.output().map_err(|e| format!("执行 curl 下载失败: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "下载失败 ({}): {}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `(tag_name, archive_name, sha256)` from checksums.txt for a given target triple.
+/// Example line: `abcdef...  ppnet-v0.1.0-aarch64-apple-darwin.tar.gz`
+pub fn parse_release_from_checksums(
+    content: &str,
+    target_triple: &str,
+    expected_version: Option<&str>,
+) -> Option<(String, String, String)> {
+    let suffix = format!("-{}.tar.gz", target_triple);
+    let expected_tag = expected_version.map(normalize_tag);
+
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let raw_name = parts.next()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let clean_name = raw_name.trim_start_matches('*').trim_start_matches("./");
+        if let Some(rest) = clean_name.strip_prefix("ppnet-") {
+            if let Some(tag) = rest.strip_suffix(&suffix) {
+                if tag.is_empty() {
+                    continue;
+                }
+                if let Some(ref exp) = expected_tag {
+                    if tag != exp {
+                        continue;
+                    }
+                }
+                return Some((tag.to_string(), clean_name.to_string(), hash.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn find_ppnet_binary(dir: &Path) -> Option<PathBuf> {
@@ -263,148 +639,6 @@ fn find_ppnet_binary(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn fetch_release_info(
-    repo: &str,
-    target_version: Option<&str>,
-    token: Option<&str>,
-) -> Result<ReleaseInfo, String> {
-    let api_url = match target_version {
-        Some(v) => {
-            let tag = if v.starts_with('v') {
-                v.to_string()
-            } else {
-                format!("v{}", v)
-            };
-            format!("https://api.github.com/repos/{}/releases/tags/{}", repo, tag)
-        }
-        None => format!("https://api.github.com/repos/{}/releases/latest", repo),
-    };
-
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "-fsSL",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "30",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        &format!("User-Agent: ppnet/{}", CURRENT_VERSION),
-    ]);
-    if let Some(tok) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {}", tok)]);
-    }
-    cmd.arg(&api_url);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("执行 curl 查询 GitHub Releases 失败: {}", e))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "查询 GitHub Release 失败 ({}): {}\n请确认仓库 {} 已发布 Release 且网络可达（私有仓库请设置 GITHUB_TOKEN）。",
-            api_url,
-            stderr.trim(),
-            repo
-        ));
-    }
-
-    let body = String::from_utf8_lossy(&out.stdout);
-    parse_release_json(&body)
-}
-
-fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
-    let val = parse_json(body).map_err(|e| format!("解析 GitHub API 响应 JSON 失败: {}", e))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "GitHub API 响应根节点不是 JSON 对象".to_string())?;
-    let tag_name = obj
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "GitHub Release 响应缺少 tag_name 字段".to_string())?
-        .to_string();
-
-    let mut assets = Vec::new();
-    if let Some(arr) = obj.get("assets").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(m) = item.as_object() {
-                let name = m
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let api_url = m
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let browser_download_url = m
-                    .get("browser_download_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !name.is_empty() && (!browser_download_url.is_empty() || !api_url.is_empty()) {
-                    assets.push(ReleaseAsset {
-                        name,
-                        api_url,
-                        browser_download_url,
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(ReleaseInfo { tag_name, assets })
-}
-
-fn download_asset(
-    asset: &ReleaseAsset,
-    dest: &Path,
-    token: Option<&str>,
-) -> Result<(), String> {
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "-fSL",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "180",
-        "-H",
-        &format!("User-Agent: ppnet/{}", CURRENT_VERSION),
-    ]);
-
-    let download_url = if let Some(tok) = token {
-        cmd.args([
-            "-H",
-            "Accept: application/octet-stream",
-            "-H",
-            &format!("Authorization: Bearer {}", tok),
-        ]);
-        if !asset.api_url.is_empty() {
-            &asset.api_url
-        } else {
-            &asset.browser_download_url
-        }
-    } else {
-        &asset.browser_download_url
-    };
-
-    cmd.args(["-o", dest.to_str().unwrap_or(""), download_url]);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("执行 curl 下载 {} 失败: {}", asset.name, e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "下载 {} 失败: {}",
-            asset.name,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
 fn compute_sha256(path: &Path) -> Result<String, String> {
     let out = Command::new("/usr/bin/shasum")
         .args(["-a", "256", path.to_str().unwrap_or("")])
@@ -424,21 +658,17 @@ fn compute_sha256(path: &Path) -> Result<String, String> {
         .ok_or_else(|| "无法解析 shasum 输出".to_string())
 }
 
-fn parse_checksum_for_file(content: &str, filename: &str) -> Option<String> {
-    for line in content.lines() {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
-        let clean_name = name.trim_start_matches('*').trim_start_matches("./");
-        if clean_name == filename {
-            return Some(hash.to_string());
-        }
-    }
-    None
-}
-
 fn normalize_version(v: &str) -> &str {
     v.trim().trim_start_matches('v').trim_start_matches('V')
+}
+
+fn normalize_tag(v: &str) -> String {
+    let t = v.trim();
+    if t.starts_with('v') {
+        t.to_string()
+    } else {
+        format!("v{}", t)
+    }
 }
 
 fn current_target_triple() -> Result<&'static str, String> {
@@ -463,37 +693,75 @@ fn resolve_update_user(explicit: Option<&str>) -> Result<String, String> {
     Err("请使用 `sudo ppnet update` 或通过 `--user <用户名>` 指定目标用户".to_string())
 }
 
+fn resolve_user_config_path(username: &str) -> PathBuf {
+    if let Ok(out) = Command::new("/usr/bin/dscl")
+        .args([".", "-read", &format!("/Users/{}", username), "NFSHomeDirectory"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some((_, home)) = text.split_once(':') {
+                let h = home.trim();
+                if !h.is_empty() {
+                    return PathBuf::from(h).join(".ppnet").join("config.yml");
+                }
+            }
+        }
+    }
+    PathBuf::from(format!("/Users/{}/.ppnet/config.yml", username))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_release_json_and_checksum() {
-        let sample = r#"{
-          "tag_name": "v0.2.0",
-          "assets": [
-            {
-              "name": "ppnet-v0.2.0-aarch64-apple-darwin.tar.gz",
-              "url": "https://api.github.com/repos/xiaomeipp/ppnet/releases/assets/101",
-              "browser_download_url": "https://github.com/xiaomeipp/ppnet/releases/download/v0.2.0/ppnet-v0.2.0-aarch64-apple-darwin.tar.gz"
-            },
-            {
-              "name": "checksums.txt",
-              "url": "https://api.github.com/repos/xiaomeipp/ppnet/releases/assets/102",
-              "browser_download_url": "https://github.com/xiaomeipp/ppnet/releases/download/v0.2.0/checksums.txt"
-            }
-          ]
-        }"#;
-        let info = parse_release_json(sample).unwrap();
-        assert_eq!(info.tag_name, "v0.2.0");
-        assert_eq!(info.assets.len(), 2);
-        assert_eq!(normalize_version(&info.tag_name), "0.2.0");
-
-        let cs = "abcdef0123456789  ppnet-v0.2.0-aarch64-apple-darwin.tar.gz\n11112222  ppnet-v0.2.0-x86_64-apple-darwin.tar.gz\n";
+    fn test_apply_mirror_formats() {
         assert_eq!(
-            parse_checksum_for_file(cs, "ppnet-v0.2.0-aarch64-apple-darwin.tar.gz").as_deref(),
-            Some("abcdef0123456789")
+            apply_mirror("https://ghfast.top/", "https://github.com/xiaomeipp/ppnet/releases/latest/download/checksums.txt"),
+            "https://ghfast.top/https://github.com/xiaomeipp/ppnet/releases/latest/download/checksums.txt"
         );
-        assert!(parse_checksum_for_file(cs, "missing.tar.gz").is_none());
+        assert_eq!(
+            apply_mirror("https://my.workers.dev/?url={url}", "https://github.com/a/b"),
+            "https://my.workers.dev/?url=https://github.com/a/b"
+        );
+    }
+
+    #[test]
+    fn test_parse_release_from_checksums() {
+        let hash1 = "a".repeat(64);
+        let hash2 = "b".repeat(64);
+        let cs = format!(
+            "{}  ppnet-v0.2.0-aarch64-apple-darwin.tar.gz\n{}  ppnet-v0.2.0-x86_64-apple-darwin.tar.gz\n",
+            hash1, hash2
+        );
+        let (tag, name, sha) =
+            parse_release_from_checksums(&cs, "aarch64-apple-darwin", None).unwrap();
+        assert_eq!(tag, "v0.2.0");
+        assert_eq!(name, "ppnet-v0.2.0-aarch64-apple-darwin.tar.gz");
+        assert_eq!(sha, hash1);
+
+        let (tag2, name2, sha2) =
+            parse_release_from_checksums(&cs, "x86_64-apple-darwin", Some("0.2.0")).unwrap();
+        assert_eq!(tag2, "v0.2.0");
+        assert_eq!(name2, "ppnet-v0.2.0-x86_64-apple-darwin.tar.gz");
+        assert_eq!(sha2, hash2);
+
+        assert!(parse_release_from_checksums(&cs, "aarch64-apple-darwin", Some("v9.9.9")).is_none());
+    }
+
+    #[test]
+    fn test_source_plan_ordering() {
+        let auto_plan = build_source_plan(None, false);
+        assert!(matches!(auto_plan[0], DownloadSource::Direct));
+        assert!(auto_plan.len() >= 4);
+
+        let custom_plan = build_source_plan(Some("https://my-mirror.example"), false);
+        assert!(matches!(&custom_plan[0], DownloadSource::Mirror(m) if m == "https://my-mirror.example"));
+        assert!(matches!(custom_plan.last().unwrap(), DownloadSource::Direct));
+
+        let direct_only = build_source_plan(Some("none"), false);
+        assert_eq!(direct_only.len(), 1);
+        assert!(matches!(direct_only[0], DownloadSource::Direct));
     }
 }

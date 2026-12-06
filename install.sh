@@ -3,8 +3,10 @@ set -eu
 
 REPO="${PPNET_REPO:-xiaomeipp/ppnet}"
 VERSION="${PPNET_VERSION:-}"
-TOKEN="${GITHUB_TOKEN:-}"
+MIRROR="${PPNET_MIRROR:-}"
 TARGET_USER="${PPNET_USER:-${SUDO_USER:-}}"
+
+FALLBACK_MIRRORS="https://ghfast.top https://gh-proxy.com https://ghproxy.net"
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "错误: ppnet 仅支持 macOS。" >&2
@@ -12,14 +14,13 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "错误: 安装系统常驻服务需要 root 权限，请使用 sudo 运行:" >&2
-  echo "  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo sh" >&2
+  echo "错误: 安装系统常驻服务需要 root 权限，请使用 sudo 运行。" >&2
   exit 1
 fi
 
 if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
   echo "错误: 无法识别目标普通用户，请通过 PPNET_USER 指定:" >&2
-  echo "  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo PPNET_USER=<你的用户名> sh" >&2
+  echo "  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo PPNET_USER=<你的用户名> PPNET_MIRROR=https://ghfast.top sh" >&2
   exit 1
 fi
 
@@ -37,73 +38,93 @@ TMPDIR_WORK="$(mktemp -d /tmp/ppnet-install.XXXXXX)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
 
 if [ -z "$VERSION" ]; then
-  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  RAW_CHECKSUMS_URL="https://github.com/${REPO}/releases/latest/download/checksums.txt"
 else
   case "$VERSION" in
     v*) TAG="$VERSION" ;;
     *)  TAG="v$VERSION" ;;
   esac
-  API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+  RAW_CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${TAG}/checksums.txt"
 fi
 
-echo "正在从 GitHub (${REPO}) 获取版本信息..."
-if [ -n "$TOKEN" ]; then
-  RELEASE_JSON="$(curl -fsSL \
-    -H "Accept: application/vnd.github+json" \
-    -H "Authorization: Bearer ${TOKEN}" \
-    -H "User-Agent: ppnet-installer" \
-    "$API_URL")"
+# Build ordered list of download sources ("direct" or mirror base URL)
+SOURCES=""
+if [ "$MIRROR" = "none" ] || [ "$MIRROR" = "direct" ]; then
+  SOURCES="direct"
+elif [ -n "$MIRROR" ] && [ "$MIRROR" != "auto" ]; then
+  SOURCES="$MIRROR $FALLBACK_MIRRORS direct"
 else
-  RELEASE_JSON="$(curl -fsSL \
-    -H "Accept: application/vnd.github+json" \
-    -H "User-Agent: ppnet-installer" \
-    "$API_URL")"
+  SOURCES="direct $FALLBACK_MIRRORS"
 fi
 
-TAG_NAME="$(printf '%s' "$RELEASE_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-if [ -z "$TAG_NAME" ]; then
-  echo "错误: 无法解析最新 Release 版本号，请确认 ${REPO} 已发布 Release。" >&2
+format_url() {
+  src="$1"
+  raw="$2"
+  if [ "$src" = "direct" ]; then
+    printf '%s' "$raw"
+  else
+    clean_src="${src%/}"
+    printf '%s/%s' "$clean_src" "$raw"
+  fi
+}
+
+CHECKSUMS_PATH="${TMPDIR_WORK}/checksums.txt"
+CHOSEN_SRC=""
+
+echo "正在获取 ${REPO} (${TARGET_TRIPLE}) 版本校验清单..."
+for src in $SOURCES; do
+  url="$(format_url "$src" "$RAW_CHECKSUMS_URL")"
+  echo "  尝试来源: ${src} ..."
+  if curl -fsSL --connect-timeout 8 --max-time 20 -H "User-Agent: ppnet-installer" -o "$CHECKSUMS_PATH" "$url" 2>/dev/null; then
+    if grep -q -- "-${TARGET_TRIPLE}.tar.gz" "$CHECKSUMS_PATH" 2>/dev/null; then
+      CHOSEN_SRC="$src"
+      break
+    fi
+  fi
+done
+
+if [ -z "$CHOSEN_SRC" ]; then
+  echo "错误: 所有下载源均失败，无法获取 checksums.txt。" >&2
+  echo "提示: 可指定自定义镜像 PPNET_MIRROR=https://你的镜像地址 再试。" >&2
   exit 1
 fi
 
-ARCHIVE_NAME="ppnet-${TAG_NAME}-${TARGET_TRIPLE}.tar.gz"
-DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${TAG_NAME}"
+MATCH_LINE="$(awk -v suffix="-${TARGET_TRIPLE}.tar.gz" '
+  length($1) == 64 {
+    name = $2
+    sub(/^\*/, "", name)
+    sub(/^\.\//, "", name)
+    if (index(name, "ppnet-") == 1 && substr(name, length(name) - length(suffix) + 1) == suffix) {
+      print $1 " " name
+      exit
+    }
+  }
+' "$CHECKSUMS_PATH")"
+
+if [ -z "$MATCH_LINE" ]; then
+  echo "错误: checksums.txt 中未找到 ${TARGET_TRIPLE} 对应安装包。" >&2
+  exit 1
+fi
+
+EXPECTED_SHA="$(printf '%s' "$MATCH_LINE" | awk '{ print $1 }')"
+ARCHIVE_NAME="$(printf '%s' "$MATCH_LINE" | awk '{ print $2 }')"
+TAG_NAME="$(printf '%s' "$ARCHIVE_NAME" | sed "s/^ppnet-//; s/-${TARGET_TRIPLE}\.tar\.gz$//")"
+
+RAW_ARCHIVE_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/${ARCHIVE_NAME}"
+ARCHIVE_URL="$(format_url "$CHOSEN_SRC" "$RAW_ARCHIVE_URL")"
 ARCHIVE_PATH="${TMPDIR_WORK}/${ARCHIVE_NAME}"
-CHECKSUMS_PATH="${TMPDIR_WORK}/checksums.txt"
 
-echo "正在下载 ${ARCHIVE_NAME} ..."
-if [ -n "$TOKEN" ]; then
-  # For private repos, fetch via GitHub API asset endpoint
-  ASSET_URL="$(printf '%s' "$RELEASE_JSON" | tr ',' '\n' | awk -v name="\"${ARCHIVE_NAME}\"" '
-    /"url":.*"releases\/assets\// { last_url=$0 }
-    index($0, name) > 0 && last_url != "" { print last_url; exit }
-  ' | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  CS_URL="$(printf '%s' "$RELEASE_JSON" | tr ',' '\n' | awk '
-    /"url":.*"releases\/assets\// { last_url=$0 }
-    /"checksums\.txt"/ && last_url != "" { print last_url; exit }
-  ' | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  curl -fsSL -H "Accept: application/octet-stream" -H "Authorization: Bearer ${TOKEN}" -o "$ARCHIVE_PATH" "$ASSET_URL"
-  if [ -n "$CS_URL" ]; then
-    curl -fsSL -H "Accept: application/octet-stream" -H "Authorization: Bearer ${TOKEN}" -o "$CHECKSUMS_PATH" "$CS_URL" || true
-  fi
-else
-  curl -fsSL -o "$ARCHIVE_PATH" "${DOWNLOAD_BASE}/${ARCHIVE_NAME}"
-  curl -fsSL -o "$CHECKSUMS_PATH" "${DOWNLOAD_BASE}/checksums.txt" 2>/dev/null || true
-fi
+echo "正在下载 ${ARCHIVE_NAME} (版本 ${TAG_NAME}, 来源 ${CHOSEN_SRC})..."
+curl -fSL --connect-timeout 15 --max-time 180 -H "User-Agent: ppnet-installer" -o "$ARCHIVE_PATH" "$ARCHIVE_URL"
 
-if [ -f "$CHECKSUMS_PATH" ]; then
-  EXPECTED_SHA="$(awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == "*"f { print $1; exit }' "$CHECKSUMS_PATH")"
-  if [ -n "$EXPECTED_SHA" ]; then
-    ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{ print $1 }')"
-    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-      echo "错误: SHA256 校验失败！" >&2
-      echo "  期望: $EXPECTED_SHA" >&2
-      echo "  实际: $ACTUAL_SHA" >&2
-      exit 1
-    fi
-    echo "  [OK] SHA256 校验通过"
-  fi
+ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{ print $1 }')"
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  echo "错误: SHA256 校验失败！" >&2
+  echo "  期望: $EXPECTED_SHA" >&2
+  echo "  实际: $ACTUAL_SHA" >&2
+  exit 1
 fi
+echo "  [OK] SHA256 校验通过"
 
 tar -xzf "$ARCHIVE_PATH" -C "$TMPDIR_WORK"
 chmod +x "${TMPDIR_WORK}/ppnet"

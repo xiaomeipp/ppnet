@@ -83,8 +83,8 @@ fn print_help() {
 
 系统管理命令 (需要 sudo):
   sudo ppnet install   [--user <用户名>]     安装为系统常驻 LaunchDaemon（仅需执行一次）
-  sudo ppnet update    [--auto-off] [--force] [--version <tag>] [--repo <owner/repo>]
-                                             从 GitHub Releases 自动下载校验并更新常驻服务
+  sudo ppnet update    [--mirror <url|none>] [--proxy <url>] [--auto-off] [--force] [--version <tag>]
+                                             从 GitHub Releases 自动下载校验并更新（直连失败自动回退镜像）
   sudo ppnet uninstall                       卸载常驻服务并还原 PF 配置（保留 ~/.ppnet/config.yml）
   sudo ppnet recover   [--force-dhcp]        紧急恢复网络（即使守护进程异常也可一键恢复）
 
@@ -467,6 +467,9 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
     let target_version = extract_flag_value(args, "--version")?;
     let force = has_flag(args, "--force");
     let auto_off = has_flag(args, "--auto-off");
+    let mirror = extract_flag_value(args, "--mirror")?
+        .or_else(|| env::var("PPNET_MIRROR").ok().filter(|s| !s.trim().is_empty()));
+    let proxy = extract_flag_value(args, "--proxy")?;
     let token = extract_flag_value(args, "--token")?
         .or_else(|| env::var("GITHUB_TOKEN").ok().filter(|s| !s.trim().is_empty()));
     let user = extract_flag_value(args, "--user")?;
@@ -476,6 +479,8 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
         target_version,
         force,
         auto_off,
+        mirror,
+        proxy,
         token,
         user,
     })

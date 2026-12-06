@@ -26,9 +26,14 @@ macOS 常驻系统级网址白名单防火墙。
 
 ### 方式 A：一行命令安装（推荐，适用于任意 Mac，无需 Rust）
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo sh
-```
+- **国内无代理 Mac（走镜像加速）**：
+  ```bash
+  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo PPNET_MIRROR=https://ghfast.top sh
+  ```
+- **可直连 GitHub 的 Mac**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo sh
+  ```
 
 ### 方式 B：从源码编译安装
 
@@ -39,17 +44,29 @@ cargo build --release
 sudo ./target/release/ppnet install
 ```
 
-### 一键自更新
+### 一键自更新（支持国内无代理自动镜像回退）
 
 任意已安装 `ppnet` 的 Mac 只需一条命令即可自动拉取 GitHub 最新 Release、校验 SHA256 并平滑重启常驻守护进程（保留 `~/.ppnet/config.yml`）：
 
 ```bash
+# 默认：直连失败后自动回退内置镜像 (ghfast.top / gh-proxy.com / ghproxy.net)
 sudo ppnet update
+
+# 显式指定镜像（跳过直连超时等待，速度更快）：
+sudo ppnet update --mirror https://ghfast.top
+
 # 如果当前处于 ppnet on 开启状态，可自动临时关闭并在更新完成后恢复：
 sudo ppnet update --auto-off
+
+# 仅直连（禁用镜像回退）或指定代理：
+sudo ppnet update --mirror none
+sudo ppnet update --proxy http://127.0.0.1:7890
+
 # 指定版本或强制重装：
 sudo ppnet update --version v0.2.0 --force
 ```
+
+也可以在 `~/.ppnet/config.yml` 的 `settings` 下写入 `update_mirror: https://ghfast.top`（或你自建的 Cloudflare Worker 反代地址），以后直接敲 `sudo ppnet update` 就会默认走该镜像。
 
 ### 发布新版本（GitHub Actions 自动构建）
 

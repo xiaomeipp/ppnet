@@ -52,6 +52,7 @@ pub struct Settings {
     pub refresh_interval_secs: u64,
     pub kill_existing_connections: bool,
     pub persist_on_boot: bool,
+    pub update_mirror: Option<String>,
 }
 
 impl Default for Settings {
@@ -70,6 +71,7 @@ impl Default for Settings {
             refresh_interval_secs: 60,
             kill_existing_connections: true,
             persist_on_boot: false,
+            update_mirror: None,
         }
     }
 }
@@ -377,6 +379,15 @@ where
         }
         "persist_on_boot" => {
             settings.persist_on_boot = parse_bool(&val, line_no, key)?;
+            Ok(true)
+        }
+        "update_mirror" => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+                settings.update_mirror = None;
+            } else {
+                settings.update_mirror = Some(trimmed.to_string());
+            }
             Ok(true)
         }
         "block_policy" => {
@@ -848,6 +859,10 @@ settings:
 
   # 系统重启后是否自动保持开启状态（默认 false，重启后自动恢复正常网络更安全）
   persist_on_boot: false
+
+  # （可选）ppnet update 使用的 GitHub 镜像加速前缀，无代理环境可取消注释或自定义自建镜像
+  # 设为 "none" 表示禁用自动镜像回退（仅直连）
+  # update_mirror: https://ghfast.top
 "#
 }
 
