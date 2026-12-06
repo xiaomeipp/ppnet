@@ -150,14 +150,12 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
     let user = resolve_target_user(explicit_user)?;
     println!("正在为用户 '{}' (uid={}, gid={}) 安装 ppnet 系统常驻服务...", user.username, user.uid, user.gid);
 
-    // 1. If an older daemon is running and active, turn it off cleanly first
+    // 1. If an older daemon is running and active, turn it off cleanly and wait for full bootout
     let sock = Path::new(DEFAULT_SOCKET_PATH);
     if sock.exists() {
         let _ = ipc::send_request(sock, &IpcRequest::Off);
     }
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("system/{}", LAUNCHD_LABEL)])
-        .output();
+    bootout_and_wait();
 
     // 2. Install binary to /usr/local/bin/ppnet
     let current_exe = std::env::current_exe()
@@ -212,7 +210,7 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
         println!("  [OK] /etc/pf.conf 已挂载 ppnet 防火墙 anchor");
     }
 
-    // 6. Write LaunchDaemon plist and bootstrap
+    // 6. Write LaunchDaemon plist, enable, bootstrap (with retry), and kickstart
     let plist = render_launchd_plist(
         INSTALL_BIN_PATH,
         DEFAULT_SOCKET_PATH,
@@ -226,29 +224,49 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
     fs::set_permissions(LAUNCHD_PLIST_PATH, fs::Permissions::from_mode(0o644))
         .map_err(|e| format!("设置 plist 权限失败: {}", e))?;
 
-    let boot = Command::new("/bin/launchctl")
-        .args(["bootstrap", "system", LAUNCHD_PLIST_PATH])
-        .output()
-        .map_err(|e| format!("执行 launchctl bootstrap 失败: {}", e))?;
-    if !boot.status.success() {
-        // Fallback for older launchctl behavior
-        let load = Command::new("/bin/launchctl")
-            .args(["load", "-w", LAUNCHD_PLIST_PATH])
+    // Clear any stale disabled override in launchd
+    let _ = Command::new("/bin/launchctl")
+        .args(["enable", &format!("system/{}", LAUNCHD_LABEL)])
+        .output();
+
+    // Retry bootstrap in case launchd is still finishing a prior teardown
+    let mut last_boot_err = String::new();
+    let mut bootstrapped = false;
+    for attempt in 0..5 {
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", "system", LAUNCHD_PLIST_PATH])
             .output()
-            .map_err(|e| format!("执行 launchctl load 失败: {}", e))?;
-        if !load.status.success() {
-            return Err(format!(
-                "启动 LaunchDaemon 失败:\nbootstrap: {}\nload: {}",
-                String::from_utf8_lossy(&boot.stderr).trim(),
-                String::from_utf8_lossy(&load.stderr).trim()
-            ));
+            .map_err(|e| format!("执行 launchctl bootstrap 失败: {}", e))?;
+        if boot.status.success() {
+            bootstrapped = true;
+            break;
+        }
+        last_boot_err = String::from_utf8_lossy(&boot.stderr).trim().to_string();
+        // Check if service is actually loaded already
+        if is_launchd_service_loaded() {
+            bootstrapped = true;
+            break;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(300));
         }
     }
+
+    if !bootstrapped {
+        return Err(format!(
+            "启动 LaunchDaemon 失败 (launchctl bootstrap): {}",
+            last_boot_err
+        ));
+    }
+
+    let _ = Command::new("/bin/launchctl")
+        .args(["kickstart", "-k", &format!("system/{}", LAUNCHD_LABEL)])
+        .output();
     println!("  [OK] 已注册并启动 LaunchDaemon: {}", LAUNCHD_LABEL);
 
-    // 7. Wait for daemon socket to become ready
+    // 7. Wait for daemon socket to become ready (up to 5s)
     let mut ready = false;
-    for _ in 0..30 {
+    for _ in 0..50 {
         if let Ok(resp) = ipc::send_request(sock, &IpcRequest::Ping) {
             if resp.ok {
                 ready = true;
@@ -260,7 +278,7 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
 
     if !ready {
         return Err(format!(
-            "LaunchDaemon 已注册，但 3 秒内未响应 {}。请查看日志: {}",
+            "LaunchDaemon 已注册，但 5 秒内未响应 {}。请查看日志: {}",
             DEFAULT_SOCKET_PATH, LOG_FILE_PATH
         ));
     }
@@ -271,6 +289,30 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
     println!("  3. 查看状态:   ppnet status");
     println!("  4. 恢复网络:   ppnet off");
     Ok(())
+}
+
+fn is_launchd_service_loaded() -> bool {
+    Command::new("/bin/launchctl")
+        .args(["print", &format!("system/{}", LAUNCHD_LABEL)])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn bootout_and_wait() {
+    let target = format!("system/{}", LAUNCHD_LABEL);
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .output();
+    // Wait up to 3 seconds for launchd to completely unload the previous instance
+    for _ in 0..30 {
+        if !is_launchd_service_loaded() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Brief settle pause so the exiting process finishes unlinking the old socket
+    thread::sleep(Duration::from_millis(150));
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -289,9 +331,7 @@ pub fn uninstall() -> Result<(), String> {
     }
 
     // 2. Stop & remove LaunchDaemon
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("system/{}", LAUNCHD_LABEL)])
-        .output();
+    bootout_and_wait();
     if Path::new(LAUNCHD_PLIST_PATH).exists() {
         let _ = fs::remove_file(LAUNCHD_PLIST_PATH);
         println!("  [OK] 已移除 LaunchDaemon: {}", LAUNCHD_PLIST_PATH);
