@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "ppnet 白名单子资源助手",
+  "version": "0.1.0",
+  "description": "自动将白名单网页加载的第三方静态资源/API/子框架域名临时授权给本机 ppnet 防火墙，不污染 config.yml。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs6aWycJacZ+t8w7YvDGcCKLGDiG6axrWUYAkpPPkzpiNQoaphfGKrwKotIoHtMLZfLveGyU60C1l5h2cTxLMXvXAqwHWHuCw4J5Z7rtIQZyj0gKqyjOvNFPp042OYpdsU5BpqTfIM7TgkXe2VpeMi1UGqS+4Oyo6SL8/EjW2D5+KuvzF+fCXoSIeSPvUDPasRp5FIANbRDQvnS7HzlhsdC9jrQ60CPMclamsm5MUD6jIGE11pX5wV60QOucxEau7s4UcfIsWzbLssrqFW8bHC3lTkTR2/F9PwMlMlR2//aZdJum4Dol8+tJyNHLwYugXrvByd6tZOKn5/gfe7LIPWwIDAQAB",
+  "permissions": [
+    "webRequest",
+    "webNavigation",
+    "tabs",
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "ppnet 白名单助手",
+    "default_popup": "popup.html"
+  }
+}

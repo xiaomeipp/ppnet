@@ -10,6 +10,7 @@ mod linux_install;
 mod linux_net;
 #[cfg(target_os = "macos")]
 mod macos_net;
+mod native_host;
 #[cfg(target_os = "macos")]
 mod pf;
 mod platform;
@@ -58,6 +59,8 @@ fn main() -> ExitCode {
         "uninstall" => cmd_uninstall(rest),
         "update" | "upgrade" => cmd_update(rest),
         "recover" => cmd_recover(rest),
+        "ext" | "extension" => cmd_ext(rest),
+        "native-host" => cmd_native_host(rest),
         "daemon" => cmd_daemon(rest),
         other => Err(format!("未知命令 '{}'\n运行 `ppnet --help` 查看帮助", other)),
     };
@@ -87,6 +90,7 @@ fn print_help() {
   add     <网址/域名/IP...> [--config <p>]   添加条目到白名单（ppnet 为 ON 时自动重载生效）
   rm      <网址/域名/序号...> [--config <p>] 按域名或列表序号移除白名单条目（别名 remove，ON 时自动重载）
   preset  <list|show|on|off> [预设名...]     管理内置应用预设白名单（如 wechat, qq, todesk）
+  ext     <install|uninstall|status|path>    安装/管理 Chrome 子资源自动放行扩展（可选，不污染 config.yml）
   test    <网址/域名/IP...> [--config <p>]   测试指定网址/域名是否会被白名单放行
   init    [--config <path>] [--force]        初始化 ~/.ppnet/config.yml 默认配置模板
   logs    [-n <行数>] [-f]                   查看常驻守护进程日志
@@ -279,6 +283,15 @@ fn print_status(st: &DaemonStatus) {
             "DNS 统计:   总计 {}  |  放行 {}  |  拦截 {}",
             st.dns_total, st.dns_allowed, st.dns_blocked
         );
+        if st.temp_allowed_count > 0 {
+            println!(
+                "临时放行:   {} 个 (浏览器扩展按白名单页面动态授权，不写入 config.yml)",
+                st.temp_allowed_count
+            );
+            for d in &st.temp_allowed {
+                println!("  ~ {}", d);
+            }
+        }
         if !st.recent_blocked.is_empty() {
             println!("\n最近被拦截的域名 (若页面异常可按需加入白名单):");
             for d in &st.recent_blocked {
@@ -600,6 +613,44 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
 fn cmd_recover(args: &[String]) -> Result<(), String> {
     let force_dhcp = has_flag(args, "--force-dhcp");
     platform::sys::recover(force_dhcp)
+}
+
+fn cmd_ext(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            r#"用法:
+  ppnet ext install [--ext-id <id>] [--dir <path>]  导出 Chrome 扩展并注册 Native Messaging 桥接
+  ppnet ext status                                  查看扩展导出与浏览器桥接状态
+  ppnet ext path                                    打印扩展目录路径
+  ppnet ext uninstall                               卸载浏览器 Native Messaging 注册"#
+        );
+        return Ok(());
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "install" => {
+            let ext_id = extract_flag_value(rest, "--ext-id")?;
+            let dir = extract_flag_value(rest, "--dir")?.map(PathBuf::from);
+            native_host::install_extension(dir, ext_id)
+        }
+        "uninstall" | "rm" => native_host::uninstall_extension(),
+        "status" => native_host::print_extension_status(),
+        "path" => {
+            let p = native_host::default_extension_dir()?;
+            println!("{}", p.display());
+            Ok(())
+        }
+        other => Err(format!(
+            "未知 ext 子命令 '{}'，可选: install, uninstall, status, path",
+            other
+        )),
+    }
+}
+
+fn cmd_native_host(args: &[String]) -> Result<(), String> {
+    let sock_path = resolve_socket_path(args)?;
+    native_host::run_native_host(&sock_path)
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {

@@ -17,6 +17,11 @@ pub enum IpcRequest {
     },
     Status,
     Ping,
+    TempAllow {
+        initiator: String,
+        domains: Vec<String>,
+        ttl_secs: Option<u64>,
+    },
 }
 
 impl IpcRequest {
@@ -51,6 +56,26 @@ impl IpcRequest {
             }
             IpcRequest::Status => "{\"cmd\":\"status\"}\n".to_string(),
             IpcRequest::Ping => "{\"cmd\":\"ping\"}\n".to_string(),
+            IpcRequest::TempAllow {
+                initiator,
+                domains,
+                ttl_secs,
+            } => {
+                let doms: Vec<String> = domains
+                    .iter()
+                    .map(|d| format!("\"{}\"", json_escape(d)))
+                    .collect();
+                let ttl = match ttl_secs {
+                    Some(v) => v.to_string(),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"cmd\":\"temp_allow\",\"initiator\":\"{}\",\"domains\":[{}],\"ttl_secs\":{}}}\n",
+                    json_escape(initiator),
+                    doms.join(","),
+                    ttl
+                )
+            }
         }
     }
 
@@ -84,6 +109,28 @@ impl IpcRequest {
             }),
             "status" => Ok(IpcRequest::Status),
             "ping" => Ok(IpcRequest::Ping),
+            "temp_allow" => {
+                let initiator = obj
+                    .get("initiator")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let domains = obj
+                    .get("domains")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ttl_secs = obj.get("ttl_secs").and_then(|v| v.as_u64());
+                Ok(IpcRequest::TempAllow {
+                    initiator,
+                    domains,
+                    ttl_secs,
+                })
+            }
             other => Err(format!("未知 IPC 命令 '{}'", other)),
         }
     }
@@ -109,6 +156,8 @@ pub struct DaemonStatus {
     pub dns_blocked: u64,
     pub recent_blocked: Vec<String>,
     pub recent_allowed: Vec<String>,
+    pub temp_allowed_count: usize,
+    pub temp_allowed: Vec<String>,
 }
 
 impl DaemonStatus {
@@ -122,7 +171,7 @@ impl DaemonStatus {
         };
 
         format!(
-            "{{\"active\":{},\"pid\":{},\"uptime_secs\":{},\"config_path\":\"{}\",\"rules_domains\":{},\"rules_wildcards\":{},\"rules_ips\":{},\"allowed_ips_count\":{},\"allow_lan\":{},\"block_policy\":\"{}\",\"dns_listen\":\"{}\",\"upstreams\":{},\"services\":{},\"dns_total\":{},\"dns_allowed\":{},\"dns_blocked\":{},\"recent_blocked\":{},\"recent_allowed\":{}}}",
+            "{{\"active\":{},\"pid\":{},\"uptime_secs\":{},\"config_path\":\"{}\",\"rules_domains\":{},\"rules_wildcards\":{},\"rules_ips\":{},\"allowed_ips_count\":{},\"allow_lan\":{},\"block_policy\":\"{}\",\"dns_listen\":\"{}\",\"upstreams\":{},\"services\":{},\"dns_total\":{},\"dns_allowed\":{},\"dns_blocked\":{},\"recent_blocked\":{},\"recent_allowed\":{},\"temp_allowed_count\":{},\"temp_allowed\":{}}}",
             self.active,
             self.pid,
             self.uptime_secs,
@@ -141,6 +190,8 @@ impl DaemonStatus {
             self.dns_blocked,
             fmt_str_array(&self.recent_blocked),
             fmt_str_array(&self.recent_allowed),
+            self.temp_allowed_count,
+            fmt_str_array(&self.temp_allowed),
         )
     }
 
@@ -197,6 +248,11 @@ impl DaemonStatus {
             dns_blocked: obj.get("dns_blocked").and_then(|v| v.as_u64()).unwrap_or(0),
             recent_blocked: read_str_vec("recent_blocked"),
             recent_allowed: read_str_vec("recent_allowed"),
+            temp_allowed_count: obj
+                .get("temp_allowed_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            temp_allowed: read_str_vec("temp_allowed"),
         })
     }
 }
@@ -329,6 +385,8 @@ mod tests {
                 dns_blocked: 60,
                 recent_blocked: vec!["ads.example.com".to_string()],
                 recent_allowed: vec!["github.com".to_string()],
+                temp_allowed_count: 1,
+                temp_allowed: vec!["xmcdn.oss-cn-shanghai.aliyuncs.com (via acgo.cn, 9m50s)".to_string()],
             }),
         );
         let decoded = IpcResponse::from_json(&resp.to_json_line()).unwrap();
@@ -338,5 +396,25 @@ mod tests {
         assert!(st.active);
         assert_eq!(st.pid, 4242);
         assert_eq!(st.recent_blocked, vec!["ads.example.com".to_string()]);
+        assert_eq!(st.temp_allowed_count, 1);
+
+        let ta_req = IpcRequest::TempAllow {
+            initiator: "acgo.cn".to_string(),
+            domains: vec!["xmcdn.oss-cn-shanghai.aliyuncs.com".to_string()],
+            ttl_secs: Some(600),
+        };
+        let ta_parsed = IpcRequest::from_json(&ta_req.to_json_line()).unwrap();
+        match ta_parsed {
+            IpcRequest::TempAllow {
+                initiator,
+                domains,
+                ttl_secs,
+            } => {
+                assert_eq!(initiator, "acgo.cn");
+                assert_eq!(domains, vec!["xmcdn.oss-cn-shanghai.aliyuncs.com".to_string()]);
+                assert_eq!(ttl_secs, Some(600));
+            }
+            _ => panic!("unexpected request variant"),
+        }
     }
 }

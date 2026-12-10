@@ -165,6 +165,11 @@ impl DaemonController {
                 config_path,
                 allow_empty,
             } => self.handle_reload(config_path, allow_empty),
+            IpcRequest::TempAllow {
+                initiator,
+                domains,
+                ttl_secs,
+            } => self.handle_temp_allow(initiator, domains, ttl_secs),
         }
     }
 
@@ -531,6 +536,90 @@ impl DaemonController {
         IpcResponse::ok(msg, Some(self.build_status()))
     }
 
+    fn handle_temp_allow(
+        &mut self,
+        initiator_raw: String,
+        domains_raw: Vec<String>,
+        ttl_secs: Option<u64>,
+    ) -> IpcResponse {
+        let session = match self.session.as_ref() {
+            Some(s) => s,
+            None => return IpcResponse::ok("ppnet 未开启，无需临时放行", None),
+        };
+
+        let initiator = normalize_temp_hostname(&initiator_raw);
+        if !is_valid_temp_hostname(&initiator) {
+            return IpcResponse::err(format!("非法来源域名 '{}'", initiator_raw));
+        }
+
+        if !session.dns_server.is_static_allowed(&initiator) {
+            return IpcResponse::err(format!(
+                "来源域名 {} 不在白名单中，拒绝临时放行",
+                initiator
+            ));
+        }
+
+        let ttl_val = ttl_secs.unwrap_or(600).clamp(30, 3600);
+        let ttl = Duration::from_secs(ttl_val);
+        let mut newly_added = Vec::new();
+        let mut accepted = 0usize;
+
+        for raw in domains_raw.into_iter().take(128) {
+            let dom = normalize_temp_hostname(&raw);
+            if !is_valid_temp_hostname(&dom) {
+                continue;
+            }
+            if session.dns_server.is_static_allowed(&dom) {
+                continue;
+            }
+            accepted += 1;
+            if session
+                .dns_server
+                .add_temp_allowed(dom.clone(), initiator.clone(), ttl)
+            {
+                newly_added.push(dom);
+            }
+        }
+
+        if !newly_added.is_empty() {
+            eprintln!(
+                "[ppnet] TEMP_ALLOW via {} -> {:?} (ttl={}s)",
+                initiator, newly_added, ttl_val
+            );
+            let domains_to_resolve = newly_added.clone();
+            let upstreams = session.upstreams.clone();
+            let allowed_ips = Arc::clone(&session.allowed_ips);
+            let _ = thread::spawn(move || {
+                let mut to_add = Vec::new();
+                for dom in &domains_to_resolve {
+                    let ips = resolve_domain_direct(dom, &upstreams);
+                    if !ips.is_empty() {
+                        if let Ok(mut guard) = allowed_ips.lock() {
+                            for ip in ips {
+                                if guard.insert(ip) {
+                                    to_add.push(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !to_add.is_empty() {
+                    let _ = platform::fw::add_allowed_ips(&to_add);
+                }
+            });
+        }
+
+        IpcResponse::ok(
+            format!(
+                "accepted={} newly_added={} initiator={}",
+                accepted,
+                newly_added.len(),
+                initiator
+            ),
+            None,
+        )
+    }
+
     fn build_status(&self) -> DaemonStatus {
         let pid = std::process::id();
         let uptime_secs = self.started_at.elapsed().as_secs();
@@ -539,6 +628,7 @@ impl DaemonController {
             let (d, w, i) = s.config.rule_counts();
             let allowed_ips_count = s.allowed_ips.lock().map(|g| g.len()).unwrap_or(0);
             let stats = s.dns_server.stats_snapshot();
+            let (temp_allowed_count, temp_allowed) = s.dns_server.temp_allow_snapshot(20);
             DaemonStatus {
                 active: true,
                 pid,
@@ -570,6 +660,8 @@ impl DaemonController {
                     .take(10)
                     .map(|(_, dom)| dom)
                     .collect(),
+                temp_allowed_count,
+                temp_allowed,
             }
         } else {
             DaemonStatus {
@@ -777,4 +869,48 @@ fn spawn_refresh_thread(
             }
         })
         .ok()
+}
+
+fn normalize_temp_hostname(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_valid_temp_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod temp_allow_tests {
+    use super::*;
+
+    #[test]
+    fn test_temp_hostname_validation() {
+        assert!(is_valid_temp_hostname("acgo.cn"));
+        assert!(is_valid_temp_hostname("xmcdn.oss-cn-shanghai.aliyuncs.com"));
+        assert!(!is_valid_temp_hostname("*.aliyuncs.com"));
+        assert!(!is_valid_temp_hostname("localhost"));
+        assert!(!is_valid_temp_hostname("1.2.3.4"));
+        assert!(!is_valid_temp_hostname("bad host.com"));
+        assert!(!is_valid_temp_hostname("-bad.example.com"));
+    }
 }

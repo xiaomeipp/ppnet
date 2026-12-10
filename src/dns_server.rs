@@ -2,17 +2,126 @@ use crate::config::{DnsBlockRcode, WhitelistMatcher};
 use crate::dns_wire::{
     build_error_response, extract_response_ips, forward_dns_packet, parse_query, RCODE_SERVFAIL,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_INFLIGHT_QUERIES: usize = 64;
 const RECENT_BLOCKED_CAP: usize = 30;
 const RECENT_ALLOWED_CAP: usize = 15;
+const TEMP_ALLOW_MAX_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone)]
+struct TempAllowEntry {
+    initiator: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct TempAllowStore {
+    entries: RwLock<HashMap<String, TempAllowEntry>>,
+}
+
+impl TempAllowStore {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_allowed(&self, domain: &str) -> Option<String> {
+        let now = Instant::now();
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(domain)?;
+        if entry.expires_at > now {
+            Some(entry.initiator.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Inserts or refreshes a temporarily allowed domain.
+    /// Returns `true` if the domain was newly added (or previously expired).
+    pub fn insert(&self, domain: String, initiator: String, ttl: Duration) -> bool {
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let mut guard = match self.entries.write() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if guard.len() >= TEMP_ALLOW_MAX_ENTRIES {
+            guard.retain(|_, v| v.expires_at > now);
+            if guard.len() >= TEMP_ALLOW_MAX_ENTRIES {
+                // Evict soonest-expiring entry if still at cap
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        let was_active = guard
+            .get(&domain)
+            .map(|e| e.expires_at > now)
+            .unwrap_or(false);
+        guard.insert(
+            domain,
+            TempAllowEntry {
+                initiator,
+                expires_at,
+            },
+        );
+        !was_active
+    }
+
+    /// Removes expired entries and entries whose initiator is no longer matched by `matcher`.
+    pub fn purge_unmatched(&self, matcher: &WhitelistMatcher) -> usize {
+        let now = Instant::now();
+        let mut guard = match self.entries.write() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        let before = guard.len();
+        guard.retain(|_, v| v.expires_at > now && matcher.match_domain(&v.initiator).is_some());
+        before.saturating_sub(guard.len())
+    }
+
+    pub fn snapshot(&self, max_items: usize) -> (usize, Vec<String>) {
+        let now = Instant::now();
+        let guard = match self.entries.read() {
+            Ok(g) => g,
+            Err(_) => return (0, Vec::new()),
+        };
+        let mut active: Vec<(&String, &TempAllowEntry)> = guard
+            .iter()
+            .filter(|(_, v)| v.expires_at > now)
+            .collect();
+        let total = active.len();
+        active.sort_by(|a, b| b.1.expires_at.cmp(&a.1.expires_at));
+        let list = active
+            .into_iter()
+            .take(max_items)
+            .map(|(dom, entry)| {
+                let rem = entry.expires_at.saturating_duration_since(now).as_secs();
+                let mins = rem / 60;
+                let secs = rem % 60;
+                let ttl_str = if mins > 0 {
+                    format!("{}m{}s", mins, secs)
+                } else {
+                    format!("{}s", secs)
+                };
+                format!("{} (via {}, {})", dom, entry.initiator, ttl_str)
+            })
+            .collect();
+        (total, list)
+    }
+}
 
 pub struct DnsRuntimeConfig {
     pub matcher: WhitelistMatcher,
@@ -101,6 +210,7 @@ pub struct DnsServer {
     listen_addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
     runtime: Arc<RwLock<DnsRuntimeConfig>>,
+    temp_allow: Arc<TempAllowStore>,
     stats: Arc<DnsStats>,
     udp_handle: Option<JoinHandle<()>>,
     tcp_handle: Option<JoinHandle<()>>,
@@ -134,12 +244,14 @@ impl DnsServer {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let runtime = Arc::new(RwLock::new(runtime_cfg));
+        let temp_allow = Arc::new(TempAllowStore::new());
         let stats = Arc::new(DnsStats::new());
         let inflight = Arc::new(AtomicUsize::new(0));
 
         // UDP worker loop
         let udp_stop = Arc::clone(&stop_flag);
         let udp_runtime = Arc::clone(&runtime);
+        let udp_temp = Arc::clone(&temp_allow);
         let udp_stats = Arc::clone(&stats);
         let udp_cb = Arc::clone(&on_allowed_ips);
         let udp_inflight = Arc::clone(&inflight);
@@ -156,20 +268,25 @@ impl DnsServer {
                             let packet = buf[..n].to_vec();
                             let sock = Arc::clone(&udp_sock_loop);
                             let rt = Arc::clone(&udp_runtime);
+                            let ta = Arc::clone(&udp_temp);
                             let st = Arc::clone(&udp_stats);
                             let cb = Arc::clone(&udp_cb);
 
                             if udp_inflight.fetch_add(1, Ordering::Relaxed) < MAX_INFLIGHT_QUERIES {
                                 let counter = Arc::clone(&udp_inflight);
                                 let _ = thread::spawn(move || {
-                                    if let Some(resp) = handle_dns_packet(&packet, false, &rt, &st, &cb) {
+                                    if let Some(resp) =
+                                        handle_dns_packet(&packet, false, &rt, &ta, &st, &cb)
+                                    {
                                         let _ = sock.send_to(&resp, peer);
                                     }
                                     counter.fetch_sub(1, Ordering::Relaxed);
                                 });
                             } else {
                                 udp_inflight.fetch_sub(1, Ordering::Relaxed);
-                                if let Some(resp) = handle_dns_packet(&packet, false, &rt, &st, &cb) {
+                                if let Some(resp) =
+                                    handle_dns_packet(&packet, false, &rt, &ta, &st, &cb)
+                                {
                                     let _ = sock.send_to(&resp, peer);
                                 }
                             }
@@ -194,6 +311,7 @@ impl DnsServer {
         // TCP worker loop
         let tcp_stop = Arc::clone(&stop_flag);
         let tcp_runtime = Arc::clone(&runtime);
+        let tcp_temp = Arc::clone(&temp_allow);
         let tcp_stats = Arc::clone(&stats);
         let tcp_cb = Arc::clone(&on_allowed_ips);
         let tcp_inflight = Arc::clone(&inflight);
@@ -205,17 +323,18 @@ impl DnsServer {
                     match tcp_listener.accept() {
                         Ok((stream, _peer)) => {
                             let rt = Arc::clone(&tcp_runtime);
+                            let ta = Arc::clone(&tcp_temp);
                             let st = Arc::clone(&tcp_stats);
                             let cb = Arc::clone(&tcp_cb);
                             if tcp_inflight.fetch_add(1, Ordering::Relaxed) < MAX_INFLIGHT_QUERIES {
                                 let counter = Arc::clone(&tcp_inflight);
                                 let _ = thread::spawn(move || {
-                                    handle_tcp_client(stream, &rt, &st, &cb);
+                                    handle_tcp_client(stream, &rt, &ta, &st, &cb);
                                     counter.fetch_sub(1, Ordering::Relaxed);
                                 });
                             } else {
                                 tcp_inflight.fetch_sub(1, Ordering::Relaxed);
-                                handle_tcp_client(stream, &rt, &st, &cb);
+                                handle_tcp_client(stream, &rt, &ta, &st, &cb);
                             }
                         }
                         Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -236,6 +355,7 @@ impl DnsServer {
             listen_addr,
             stop_flag,
             runtime,
+            temp_allow,
             stats,
             udp_handle: Some(udp_handle),
             tcp_handle: Some(tcp_handle),
@@ -247,9 +367,26 @@ impl DnsServer {
     }
 
     pub fn update_runtime(&self, new_cfg: DnsRuntimeConfig) {
+        self.temp_allow.purge_unmatched(&new_cfg.matcher);
         if let Ok(mut guard) = self.runtime.write() {
             *guard = new_cfg;
         }
+    }
+
+    pub fn is_static_allowed(&self, domain: &str) -> bool {
+        if let Ok(guard) = self.runtime.read() {
+            guard.matcher.match_domain(domain).is_some()
+        } else {
+            false
+        }
+    }
+
+    pub fn add_temp_allowed(&self, domain: String, initiator: String, ttl: Duration) -> bool {
+        self.temp_allow.insert(domain, initiator, ttl)
+    }
+
+    pub fn temp_allow_snapshot(&self, max_items: usize) -> (usize, Vec<String>) {
+        self.temp_allow.snapshot(max_items)
     }
 
     pub fn stats_snapshot(&self) -> DnsStatsSnapshot {
@@ -276,6 +413,7 @@ impl Drop for DnsServer {
 fn handle_tcp_client(
     mut stream: TcpStream,
     runtime: &Arc<RwLock<DnsRuntimeConfig>>,
+    temp_allow: &Arc<TempAllowStore>,
     stats: &Arc<DnsStats>,
     on_allowed_ips: &OnAllowedIps,
 ) {
@@ -295,7 +433,8 @@ fn handle_tcp_client(
     if stream.read_exact(&mut packet).is_err() {
         return;
     }
-    if let Some(resp) = handle_dns_packet(&packet, true, runtime, stats, on_allowed_ips) {
+    if let Some(resp) = handle_dns_packet(&packet, true, runtime, temp_allow, stats, on_allowed_ips)
+    {
         if let Ok(resp_len) = u16::try_from(resp.len()) {
             let _ = stream.write_all(&resp_len.to_be_bytes());
             let _ = stream.write_all(&resp);
@@ -307,6 +446,7 @@ fn handle_dns_packet(
     packet: &[u8],
     is_tcp: bool,
     runtime: &Arc<RwLock<DnsRuntimeConfig>>,
+    temp_allow: &Arc<TempAllowStore>,
     stats: &Arc<DnsStats>,
     on_allowed_ips: &OnAllowedIps,
 ) -> Option<Vec<u8>> {
@@ -322,8 +462,12 @@ fn handle_dns_packet(
         };
         let matched = if query.qname == "localhost" || query.qname.ends_with(".localhost") {
             Some("localhost".to_string())
+        } else if let Some(rule) = guard.matcher.match_domain(&query.qname) {
+            Some(rule.to_string())
         } else {
-            guard.matcher.match_domain(&query.qname).map(|s| s.to_string())
+            temp_allow
+                .is_allowed(&query.qname)
+                .map(|init| format!("temp:{}", init))
         };
         (matched, guard.upstreams.clone(), guard.block_rcode)
     };
@@ -377,11 +521,12 @@ mod tests {
             upstreams: vec![],
             block_rcode: DnsBlockRcode::NxDomain,
         }));
+        let temp_allow = Arc::new(TempAllowStore::new());
         let stats = Arc::new(DnsStats::new());
         let cb: OnAllowedIps = Arc::new(|_, _| {});
 
         let pkt = build_query_packet(0x4242, "blocked.example.org", QTYPE_A).unwrap();
-        let resp = handle_dns_packet(&pkt, false, &rt, &stats, &cb).unwrap();
+        let resp = handle_dns_packet(&pkt, false, &rt, &temp_allow, &stats, &cb).unwrap();
         assert_eq!(resp[0], 0x42);
         assert_eq!(resp[1], 0x42);
         assert_eq!(resp[2] & 0x80, 0x80);
@@ -396,7 +541,42 @@ mod tests {
 
         // Switch block rcode to REFUSED dynamically
         rt.write().unwrap().block_rcode = DnsBlockRcode::Refused;
-        let resp2 = handle_dns_packet(&pkt, false, &rt, &stats, &cb).unwrap();
+        let resp2 = handle_dns_packet(&pkt, false, &rt, &temp_allow, &stats, &cb).unwrap();
         assert_eq!(resp2[3] & 0x0f, RCODE_REFUSED);
+    }
+
+    #[test]
+    fn test_temp_allow_store_lifecycle() {
+        let store = TempAllowStore::new();
+        assert!(store.is_allowed("xmcdn.oss-cn-shanghai.aliyuncs.com").is_none());
+
+        let newly = store.insert(
+            "xmcdn.oss-cn-shanghai.aliyuncs.com".to_string(),
+            "acgo.cn".to_string(),
+            Duration::from_secs(600),
+        );
+        assert!(newly);
+        assert_eq!(
+            store.is_allowed("xmcdn.oss-cn-shanghai.aliyuncs.com").as_deref(),
+            Some("acgo.cn")
+        );
+
+        // Refresh returns false (not newly added)
+        let newly2 = store.insert(
+            "xmcdn.oss-cn-shanghai.aliyuncs.com".to_string(),
+            "acgo.cn".to_string(),
+            Duration::from_secs(600),
+        );
+        assert!(!newly2);
+
+        // Purge keeps entries whose initiator is still in whitelist
+        let cfg_with_acgo = Config::parse_yaml("whitelist:\n  - acgo.cn\n").unwrap();
+        assert_eq!(store.purge_unmatched(&cfg_with_acgo.build_matcher()), 0);
+        assert!(store.is_allowed("xmcdn.oss-cn-shanghai.aliyuncs.com").is_some());
+
+        // Purge removes entries once initiator is removed from whitelist
+        let cfg_without_acgo = Config::parse_yaml("whitelist:\n  - github.com\n").unwrap();
+        assert_eq!(store.purge_unmatched(&cfg_without_acgo.build_matcher()), 1);
+        assert!(store.is_allowed("xmcdn.oss-cn-shanghai.aliyuncs.com").is_none());
     }
 }

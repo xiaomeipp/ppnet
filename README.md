@@ -131,6 +131,25 @@ ppnet logs -f
 ppnet off
 ```
 
+## Chrome 子资源自动放行扩展（可选）
+
+如果某些白名单网站（如 `acgo.cn` 等）引用了大量第三方 CDN / OSS 静态资源、API 或验证码子框架，不想把几十个第三方域名都写进 `~/.ppnet/config.yml`，可以安装内置的 Chrome 扩展：
+
+```bash
+# 一键导出 Chrome 扩展至 ~/.ppnet/chrome-extension 并注册 Native Messaging 桥接（无需 sudo）
+ppnet ext install
+
+# 查看桥接状态 / 卸载桥接
+ppnet ext status
+ppnet ext uninstall
+```
+
+然后打开 Chrome 访问 `chrome://extensions/` → 开启右上角「开发者模式」→ 点击「加载已解压的扩展程序」→ 选择 `~/.ppnet/chrome-extension`。
+
+工作原理与安全保证：
+- **不污染 `config.yml`**：扩展仅把白名单标签页发起的第三方子资源（CSS / JS / 图片 / 字体 / XHR / `sub_frame` 等，**排除 `main_frame` 主页跳转**）临时授权到守护进程内存（默认 TTL 10 分钟），`ppnet off` 或移除主域名后立即失效。
+- **零侵入、完全可选**：不安装任何 HTTPS 根证书，通过 Native Messaging 复用本机 `ppnet.sock`。**不安装此扩展时，`ppnet` 照常独立运行，不受任何影响。**
+
 ## 配置文件说明 (`~/.ppnet/config.yml`)
 
 ```yaml
