@@ -24,8 +24,13 @@ use crate::ipc::{DaemonStatus, IpcRequest};
 use crate::platform::{DEFAULT_SOCKET_PATH, DEFAULT_STATE_PATH};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+
+unsafe extern "C" {
+    fn isatty(fd: i32) -> i32;
+}
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -209,9 +214,63 @@ fn cmd_on(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn prompt_off_password() -> Result<String, String> {
+    struct EchoGuard {
+        active: bool,
+    }
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = Command::new("stty")
+                    .arg("echo")
+                    .stdin(Stdio::inherit())
+                    .status();
+            }
+        }
+    }
+
+    let is_tty = unsafe { isatty(0) } == 1;
+    let mut guard = EchoGuard { active: false };
+    if is_tty {
+        eprint!("请输入关闭密码: ");
+        let _ = io::stderr().flush();
+        if Command::new("stty")
+            .arg("-echo")
+            .stdin(Stdio::inherit())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            guard.active = true;
+        }
+    }
+
+    let mut input = String::new();
+    let read_res = io::stdin().read_line(&mut input);
+    drop(guard);
+    if is_tty {
+        eprintln!();
+    }
+
+    let n = read_res.map_err(|e| format!("读取密码失败: {}", e))?;
+    if n == 0 {
+        return Err("已取消输入密码".to_string());
+    }
+    Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
 fn cmd_off(args: &[String]) -> Result<(), String> {
     let sock_path = resolve_socket_path(args)?;
-    let resp = ipc::send_request(&sock_path, &IpcRequest::Off)?;
+    let pwd = prompt_off_password()?;
+    if pwd != ipc::OFF_PASSWORD {
+        return Err("密码错误，拒绝关闭 ppnet".to_string());
+    }
+    let resp = ipc::send_request(
+        &sock_path,
+        &IpcRequest::Off {
+            password: Some(pwd),
+        },
+    )?;
     if !resp.ok {
         return Err(resp.message);
     }

@@ -155,7 +155,7 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
     // 1. Gracefully stop old daemon if running
     let sock = Path::new(DEFAULT_SOCKET_PATH);
     if sock.exists() {
-        let _ = ipc::send_request(sock, &IpcRequest::Off);
+        let _ = ipc::send_request(sock, &IpcRequest::off_internal());
     }
     let _ = Command::new("systemctl")
         .args(["stop", SYSTEMD_UNIT_NAME])
@@ -276,7 +276,7 @@ pub fn uninstall() -> Result<(), String> {
 
     let sock = Path::new(DEFAULT_SOCKET_PATH);
     if sock.exists() {
-        if let Ok(resp) = ipc::send_request(sock, &IpcRequest::Off) {
+        if let Ok(resp) = ipc::send_request(sock, &IpcRequest::off_internal()) {
             println!("  [OK] {}", resp.message);
         }
     }

@@ -160,7 +160,7 @@ impl DaemonController {
                 config_path,
                 allow_empty,
             } => self.handle_on(config_path, allow_empty),
-            IpcRequest::Off => self.handle_off(),
+            IpcRequest::Off { password } => self.handle_off(password.as_deref()),
             IpcRequest::Reload {
                 config_path,
                 allow_empty,
@@ -396,7 +396,7 @@ impl DaemonController {
             .map(|s| s.dns_server.listen_addr() != cfg.settings.dns_listen)
             .unwrap_or(false);
         if listen_changed {
-            let _ = self.handle_off();
+            let _ = self.handle_off(Some(crate::ipc::OFF_PASSWORD));
             return self.handle_on(Some(cfg_path.to_string_lossy().to_string()), allow_empty);
         }
 
@@ -489,7 +489,10 @@ impl DaemonController {
         )
     }
 
-    fn handle_off(&mut self) -> IpcResponse {
+    fn handle_off(&mut self, password: Option<&str>) -> IpcResponse {
+        if self.session.is_some() && password != Some(crate::ipc::OFF_PASSWORD) {
+            return IpcResponse::err("关闭密码错误，拒绝关闭 ppnet");
+        }
         let mut session = match self.session.take() {
             Some(s) => s,
             None => {
@@ -683,7 +686,7 @@ impl DaemonController {
         if let Some(ref s) = self.session {
             if !s.config.settings.persist_on_boot {
                 eprintln!("[ppnet] 收到停止信号，正在自动关闭拦截并恢复网络...");
-                let _ = self.handle_off();
+                let _ = self.handle_off(Some(crate::ipc::OFF_PASSWORD));
             } else {
                 eprintln!("[ppnet] 收到停止信号，persist_on_boot=true，停止本地监听...");
                 if let Some(mut sess) = self.session.take() {

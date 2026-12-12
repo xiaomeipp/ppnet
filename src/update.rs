@@ -101,7 +101,7 @@ pub fn run_update(mut opts: UpdateOptions) -> Result<(), String> {
                     }
                     if opts.auto_off {
                         println!("检测到 ppnet 正在拦截网络，按 --auto-off 临时关闭以便下载更新...");
-                        let off_resp = ipc::send_request(sock, &IpcRequest::Off)?;
+                        let off_resp = ipc::send_request(sock, &IpcRequest::off_internal())?;
                         if !off_resp.ok {
                             return Err(format!("临时关闭 ppnet 失败: {}", off_resp.message));
                         }

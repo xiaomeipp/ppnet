@@ -154,7 +154,7 @@ pub fn install(explicit_user: Option<&str>) -> Result<(), String> {
     // 1. If an older daemon is running and active, turn it off cleanly and wait for full bootout
     let sock = Path::new(DEFAULT_SOCKET_PATH);
     if sock.exists() {
-        let _ = ipc::send_request(sock, &IpcRequest::Off);
+        let _ = ipc::send_request(sock, &IpcRequest::off_internal());
     }
     bootout_and_wait();
 
@@ -326,7 +326,7 @@ pub fn uninstall() -> Result<(), String> {
     // 1. Gracefully turn off if currently active
     let sock = Path::new(DEFAULT_SOCKET_PATH);
     if sock.exists() {
-        if let Ok(resp) = ipc::send_request(sock, &IpcRequest::Off) {
+        if let Ok(resp) = ipc::send_request(sock, &IpcRequest::off_internal()) {
             println!("  [OK] {}", resp.message);
         }
     }

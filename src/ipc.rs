@@ -4,13 +4,17 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+pub const OFF_PASSWORD: &str = "ppnet123";
+
 #[derive(Debug, Clone)]
 pub enum IpcRequest {
     On {
         config_path: Option<String>,
         allow_empty: bool,
     },
-    Off,
+    Off {
+        password: Option<String>,
+    },
     Reload {
         config_path: Option<String>,
         allow_empty: bool,
@@ -25,6 +29,12 @@ pub enum IpcRequest {
 }
 
 impl IpcRequest {
+    pub fn off_internal() -> Self {
+        IpcRequest::Off {
+            password: Some(OFF_PASSWORD.to_string()),
+        }
+    }
+
     pub fn to_json_line(&self) -> String {
         match self {
             IpcRequest::On {
@@ -40,7 +50,13 @@ impl IpcRequest {
                     cfg, allow_empty
                 )
             }
-            IpcRequest::Off => "{\"cmd\":\"off\"}\n".to_string(),
+            IpcRequest::Off { password } => {
+                let pwd = match password {
+                    Some(p) => format!("\"{}\"", json_escape(p)),
+                    None => "null".to_string(),
+                };
+                format!("{{\"cmd\":\"off\",\"password\":{}}}\n", pwd)
+            }
             IpcRequest::Reload {
                 config_path,
                 allow_empty,
@@ -102,7 +118,13 @@ impl IpcRequest {
                 config_path,
                 allow_empty,
             }),
-            "off" => Ok(IpcRequest::Off),
+            "off" => {
+                let password = obj
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Ok(IpcRequest::Off { password })
+            }
             "reload" => Ok(IpcRequest::Reload {
                 config_path,
                 allow_empty,
@@ -413,6 +435,15 @@ mod tests {
                 assert_eq!(initiator, "acgo.cn");
                 assert_eq!(domains, vec!["xmcdn.oss-cn-shanghai.aliyuncs.com".to_string()]);
                 assert_eq!(ttl_secs, Some(600));
+            }
+            _ => panic!("unexpected request variant"),
+        }
+
+        let off_req = IpcRequest::off_internal();
+        let off_parsed = IpcRequest::from_json(&off_req.to_json_line()).unwrap();
+        match off_parsed {
+            IpcRequest::Off { password } => {
+                assert_eq!(password.as_deref(), Some(OFF_PASSWORD));
             }
             _ => panic!("unexpected request variant"),
         }
