@@ -214,7 +214,7 @@ fn cmd_on(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn prompt_off_password() -> Result<String, String> {
+fn prompt_password(prompt: &str) -> Result<String, String> {
     struct EchoGuard {
         active: bool,
     }
@@ -232,7 +232,7 @@ fn prompt_off_password() -> Result<String, String> {
     let is_tty = unsafe { isatty(0) } == 1;
     let mut guard = EchoGuard { active: false };
     if is_tty {
-        eprint!("请输入关闭密码: ");
+        eprint!("{}", prompt);
         let _ = io::stderr().flush();
         if Command::new("stty")
             .arg("-echo")
@@ -259,12 +259,17 @@ fn prompt_off_password() -> Result<String, String> {
     Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
 }
 
+fn verify_password(action: &str) -> Result<String, String> {
+    let pwd = prompt_password("请输入管理密码: ")?;
+    if pwd != ipc::OFF_PASSWORD {
+        return Err(format!("密码错误，拒绝{}", action));
+    }
+    Ok(pwd)
+}
+
 fn cmd_off(args: &[String]) -> Result<(), String> {
     let sock_path = resolve_socket_path(args)?;
-    let pwd = prompt_off_password()?;
-    if pwd != ipc::OFF_PASSWORD {
-        return Err("密码错误，拒绝关闭 ppnet".to_string());
-    }
+    let pwd = verify_password("关闭 ppnet")?;
     let resp = ipc::send_request(
         &sock_path,
         &IpcRequest::Off {
@@ -455,6 +460,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     if entries.is_empty() {
         return Err("请提供要添加的网址、域名或 IP，例如: ppnet add github.com \"*.openai.com\"".to_string());
     }
+    verify_password("添加白名单")?;
 
     let added = config::add_entries_to_config(&cfg_path, &entries)?;
     if added.is_empty() {
@@ -476,6 +482,7 @@ fn cmd_remove(args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
+    verify_password("移除白名单")?;
 
     let removed = config::remove_entries_from_config(&cfg_path, &entries)?;
     if removed.is_empty() {
