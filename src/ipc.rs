@@ -26,6 +26,9 @@ pub enum IpcRequest {
         domains: Vec<String>,
         ttl_secs: Option<u64>,
     },
+    VerifyPassword {
+        password: Option<String>,
+    },
 }
 
 impl IpcRequest {
@@ -92,6 +95,13 @@ impl IpcRequest {
                     ttl
                 )
             }
+            IpcRequest::VerifyPassword { password } => {
+                let pwd = match password {
+                    Some(p) => format!("\"{}\"", json_escape(p)),
+                    None => "null".to_string(),
+                };
+                format!("{{\"cmd\":\"verify_password\",\"password\":{}}}\n", pwd)
+            }
         }
     }
 
@@ -152,6 +162,13 @@ impl IpcRequest {
                     domains,
                     ttl_secs,
                 })
+            }
+            "verify_password" => {
+                let password = obj
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Ok(IpcRequest::VerifyPassword { password })
             }
             other => Err(format!("未知 IPC 命令 '{}'", other)),
         }

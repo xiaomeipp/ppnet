@@ -1,5 +1,129 @@
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const AUTH_MAX_FAILED_ATTEMPTS: u32 = 3;
+pub const AUTH_LOCK_DURATION_SECS: u64 = 3600;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthLockState {
+    pub failed_attempts: u32,
+    pub locked_until_unix: u64,
+}
+
+impl AuthLockState {
+    pub fn load(path: &Path) -> Self {
+        let Ok(content) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(val) = parse_json(&content) else {
+            return Self::default();
+        };
+        let Some(obj) = val.as_object() else {
+            return Self::default();
+        };
+        Self {
+            failed_attempts: obj
+                .get("failed_attempts")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            locked_until_unix: obj
+                .get("locked_until_unix")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn save(&self, path: &Path) {
+        if self.failed_attempts == 0 && self.locked_until_unix == 0 {
+            let _ = fs::remove_file(path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        let data = format!(
+            "{{\n  \"failed_attempts\": {},\n  \"locked_until_unix\": {}\n}}\n",
+            self.failed_attempts, self.locked_until_unix
+        );
+        if fs::write(&tmp, data).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
+    pub fn remaining_lock_secs(&self, now_unix: u64) -> Option<u64> {
+        if self.locked_until_unix > now_unix {
+            Some(self.locked_until_unix - now_unix)
+        } else {
+            None
+        }
+    }
+
+    pub fn check_locked_at(&mut self, now_unix: u64) -> Result<(), String> {
+        if let Some(rem) = self.remaining_lock_secs(now_unix) {
+            return Err(format!(
+                "密码连续输错 {} 次，已锁定，请 {} 后再试",
+                AUTH_MAX_FAILED_ATTEMPTS,
+                format_lock_remaining(rem)
+            ));
+        }
+        if self.locked_until_unix > 0 && self.locked_until_unix <= now_unix {
+            self.failed_attempts = 0;
+            self.locked_until_unix = 0;
+        }
+        Ok(())
+    }
+
+    pub fn verify_at(
+        &mut self,
+        password: Option<&str>,
+        expected: &str,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        self.check_locked_at(now_unix)?;
+        if password == Some(expected) {
+            self.failed_attempts = 0;
+            self.locked_until_unix = 0;
+            return Ok(());
+        }
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= AUTH_MAX_FAILED_ATTEMPTS {
+            self.locked_until_unix = now_unix.saturating_add(AUTH_LOCK_DURATION_SECS);
+            self.failed_attempts = 0;
+            Err(format!(
+                "密码连续输错 {} 次，已锁定 1 小时（{} 后解锁）",
+                AUTH_MAX_FAILED_ATTEMPTS,
+                format_lock_remaining(AUTH_LOCK_DURATION_SECS)
+            ))
+        } else {
+            let left = AUTH_MAX_FAILED_ATTEMPTS - self.failed_attempts;
+            Err(format!(
+                "密码错误（连续输错 {}/{} 次，再错 {} 次将锁定 1 小时）",
+                self.failed_attempts, AUTH_MAX_FAILED_ATTEMPTS, left
+            ))
+        }
+    }
+}
+
+pub fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_lock_remaining(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 && rem > 0 {
+        format!("{} 分 {} 秒", mins, rem)
+    } else if mins > 0 {
+        format!("{} 分钟", mins)
+    } else {
+        format!("{} 秒", rem)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsBackup {
@@ -445,5 +569,43 @@ mod tests {
         let encoded = state.to_json();
         let decoded = PersistedState::from_json(&encoded).unwrap();
         assert_eq!(state, decoded);
+    }
+
+    #[test]
+    fn test_auth_lock_three_failures_lock_one_hour() {
+        let mut st = AuthLockState::default();
+        let t0 = 1_700_000_000u64;
+
+        // 1st wrong
+        let e1 = st.verify_at(Some("bad1"), "ppnet123", t0).unwrap_err();
+        assert!(e1.contains("1/3"));
+        assert_eq!(st.failed_attempts, 1);
+        assert_eq!(st.locked_until_unix, 0);
+
+        // 2nd wrong
+        let e2 = st.verify_at(Some("bad2"), "ppnet123", t0 + 1).unwrap_err();
+        assert!(e2.contains("2/3"));
+        assert_eq!(st.failed_attempts, 2);
+        assert_eq!(st.locked_until_unix, 0);
+
+        // 3rd wrong -> locked for 3600s
+        let e3 = st.verify_at(Some("bad3"), "ppnet123", t0 + 2).unwrap_err();
+        assert!(e3.contains("锁定 1 小时"));
+        assert_eq!(st.locked_until_unix, t0 + 2 + 3600);
+
+        // Even correct password is rejected while locked
+        let e_locked = st.verify_at(Some("ppnet123"), "ppnet123", t0 + 100).unwrap_err();
+        assert!(e_locked.contains("已锁定"));
+
+        // After 1 hour, correct password succeeds and resets state
+        assert!(st.verify_at(Some("ppnet123"), "ppnet123", t0 + 2 + 3600).is_ok());
+        assert_eq!(st.failed_attempts, 0);
+        assert_eq!(st.locked_until_unix, 0);
+
+        // Wrong twice then right resets consecutive counter
+        assert!(st.verify_at(Some("bad"), "ppnet123", t0 + 4000).is_err());
+        assert!(st.verify_at(Some("bad"), "ppnet123", t0 + 4001).is_err());
+        assert!(st.verify_at(Some("ppnet123"), "ppnet123", t0 + 4002).is_ok());
+        assert_eq!(st.failed_attempts, 0);
     }
 }

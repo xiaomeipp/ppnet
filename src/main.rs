@@ -259,17 +259,76 @@ fn prompt_password(prompt: &str) -> Result<String, String> {
     Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
 }
 
-fn verify_password(action: &str) -> Result<String, String> {
+fn local_auth_lock_path() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".ppnet").join(".auth_lock"))
+}
+
+fn verify_password_for_cli(sock_path: &Path) -> Result<(), String> {
+    // 1. Pre-check lock status before prompting
+    let daemon_available = match ipc::send_request(
+        sock_path,
+        &IpcRequest::VerifyPassword { password: None },
+    ) {
+        Ok(resp) => {
+            if !resp.ok {
+                return Err(resp.message);
+            }
+            true
+        }
+        Err(_) => {
+            if let Some(lock_path) = local_auth_lock_path() {
+                let mut st = state::AuthLockState::load(&lock_path);
+                let res = st.check_locked_at(state::current_unix_secs());
+                st.save(&lock_path);
+                res?;
+            }
+            false
+        }
+    };
+
+    // 2. Prompt password
     let pwd = prompt_password("请输入管理密码: ")?;
-    if pwd != ipc::OFF_PASSWORD {
-        return Err(format!("密码错误，拒绝{}", action));
+
+    // 3. Verify against daemon (or fallback local lock file when daemon is not running)
+    if daemon_available {
+        let resp = ipc::send_request(
+            sock_path,
+            &IpcRequest::VerifyPassword {
+                password: Some(pwd),
+            },
+        )?;
+        if !resp.ok {
+            return Err(resp.message);
+        }
+        Ok(())
+    } else {
+        let now = state::current_unix_secs();
+        if let Some(lock_path) = local_auth_lock_path() {
+            let mut st = state::AuthLockState::load(&lock_path);
+            let res = st.verify_at(Some(&pwd), ipc::OFF_PASSWORD, now);
+            st.save(&lock_path);
+            res
+        } else if pwd == ipc::OFF_PASSWORD {
+            Ok(())
+        } else {
+            Err("密码错误".to_string())
+        }
     }
-    Ok(pwd)
 }
 
 fn cmd_off(args: &[String]) -> Result<(), String> {
     let sock_path = resolve_socket_path(args)?;
-    let pwd = verify_password("关闭 ppnet")?;
+    let pre = ipc::send_request(
+        &sock_path,
+        &IpcRequest::VerifyPassword { password: None },
+    )?;
+    if !pre.ok {
+        return Err(pre.message);
+    }
+
+    let pwd = prompt_password("请输入管理密码: ")?;
     let resp = ipc::send_request(
         &sock_path,
         &IpcRequest::Off {
@@ -460,7 +519,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     if entries.is_empty() {
         return Err("请提供要添加的网址、域名或 IP，例如: ppnet add github.com \"*.openai.com\"".to_string());
     }
-    verify_password("添加白名单")?;
+    verify_password_for_cli(&sock_path)?;
 
     let added = config::add_entries_to_config(&cfg_path, &entries)?;
     if added.is_empty() {
@@ -482,7 +541,7 @@ fn cmd_remove(args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
-    verify_password("移除白名单")?;
+    verify_password_for_cli(&sock_path)?;
 
     let removed = config::remove_entries_from_config(&cfg_path, &entries)?;
     if removed.is_empty() {

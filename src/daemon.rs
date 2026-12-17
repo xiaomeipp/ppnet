@@ -3,7 +3,7 @@ use crate::dns_server::{DnsRuntimeConfig, DnsServer, OnAllowedIps};
 use crate::dns_wire::resolve_domain_direct;
 use crate::ipc::{DaemonStatus, IpcRequest, IpcResponse};
 use crate::platform;
-use crate::state::{DnsBackup, PersistedState};
+use crate::state::{current_unix_secs, AuthLockState, DnsBackup, PersistedState};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
@@ -85,14 +85,20 @@ struct DaemonController {
     opts: DaemonOptions,
     started_at: Instant,
     session: Option<ActiveSession>,
+    auth_lock_path: PathBuf,
+    auth_lock: AuthLockState,
 }
 
 impl DaemonController {
     fn new(opts: DaemonOptions) -> Self {
+        let auth_lock_path = opts.state_path.with_file_name("auth_lock.json");
+        let auth_lock = AuthLockState::load(&auth_lock_path);
         Self {
             opts,
             started_at: Instant::now(),
             session: None,
+            auth_lock_path,
+            auth_lock,
         }
     }
 
@@ -160,7 +166,7 @@ impl DaemonController {
                 config_path,
                 allow_empty,
             } => self.handle_on(config_path, allow_empty),
-            IpcRequest::Off { password } => self.handle_off(password.as_deref()),
+            IpcRequest::Off { password } => self.handle_off(password.as_deref(), false),
             IpcRequest::Reload {
                 config_path,
                 allow_empty,
@@ -170,6 +176,35 @@ impl DaemonController {
                 domains,
                 ttl_secs,
             } => self.handle_temp_allow(initiator, domains, ttl_secs),
+            IpcRequest::VerifyPassword { password } => {
+                self.handle_verify_password(password.as_deref())
+            }
+        }
+    }
+
+    fn verify_daemon_password(&mut self, password: Option<&str>) -> Result<(), String> {
+        let now = current_unix_secs();
+        let res = self
+            .auth_lock
+            .verify_at(password, crate::ipc::OFF_PASSWORD, now);
+        self.auth_lock.save(&self.auth_lock_path);
+        res
+    }
+
+    fn handle_verify_password(&mut self, password: Option<&str>) -> IpcResponse {
+        let now = current_unix_secs();
+        match password {
+            None => match self.auth_lock.check_locked_at(now) {
+                Ok(()) => {
+                    self.auth_lock.save(&self.auth_lock_path);
+                    IpcResponse::ok("unlocked", None)
+                }
+                Err(msg) => IpcResponse::err(msg),
+            },
+            Some(pwd) => match self.verify_daemon_password(Some(pwd)) {
+                Ok(()) => IpcResponse::ok("ok", None),
+                Err(msg) => IpcResponse::err(msg),
+            },
         }
     }
 
@@ -396,7 +431,7 @@ impl DaemonController {
             .map(|s| s.dns_server.listen_addr() != cfg.settings.dns_listen)
             .unwrap_or(false);
         if listen_changed {
-            let _ = self.handle_off(Some(crate::ipc::OFF_PASSWORD));
+            let _ = self.handle_off(None, true);
             return self.handle_on(Some(cfg_path.to_string_lossy().to_string()), allow_empty);
         }
 
@@ -489,9 +524,11 @@ impl DaemonController {
         )
     }
 
-    fn handle_off(&mut self, password: Option<&str>) -> IpcResponse {
-        if self.session.is_some() && password != Some(crate::ipc::OFF_PASSWORD) {
-            return IpcResponse::err("关闭密码错误，拒绝关闭 ppnet");
+    fn handle_off(&mut self, password: Option<&str>, bypass_auth: bool) -> IpcResponse {
+        if !bypass_auth {
+            if let Err(msg) = self.verify_daemon_password(password) {
+                return IpcResponse::err(msg);
+            }
         }
         let mut session = match self.session.take() {
             Some(s) => s,
@@ -686,7 +723,7 @@ impl DaemonController {
         if let Some(ref s) = self.session {
             if !s.config.settings.persist_on_boot {
                 eprintln!("[ppnet] 收到停止信号，正在自动关闭拦截并恢复网络...");
-                let _ = self.handle_off(Some(crate::ipc::OFF_PASSWORD));
+                let _ = self.handle_off(None, true);
             } else {
                 eprintln!("[ppnet] 收到停止信号，persist_on_boot=true，停止本地监听...");
                 if let Some(mut sess) = self.session.take() {
