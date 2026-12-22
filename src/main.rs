@@ -5,8 +5,11 @@ mod dns_wire;
 #[cfg(target_os = "macos")]
 mod install;
 mod ipc;
+#[cfg(unix)]
 mod linux_fw;
+#[cfg(unix)]
 mod linux_install;
+#[cfg(unix)]
 mod linux_net;
 #[cfg(target_os = "macos")]
 mod macos_net;
@@ -17,6 +20,12 @@ mod platform;
 mod presets;
 mod state;
 mod update;
+#[cfg(target_os = "windows")]
+mod win_fw;
+#[cfg(target_os = "windows")]
+mod win_install;
+#[cfg(target_os = "windows")]
+mod win_net;
 
 use crate::config::Config;
 use crate::daemon::DaemonOptions;
@@ -26,8 +35,11 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn isatty(fd: i32) -> i32;
 }
@@ -214,6 +226,7 @@ fn cmd_on(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn prompt_password(prompt: &str) -> Result<String, String> {
     struct EchoGuard {
         active: bool,
@@ -259,8 +272,65 @@ fn prompt_password(prompt: &str) -> Result<String, String> {
     Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
 }
 
+#[cfg(windows)]
+fn prompt_password(prompt: &str) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+
+    struct ConsoleEchoGuard {
+        handle: HANDLE,
+        orig_mode: u32,
+        active: bool,
+    }
+    impl Drop for ConsoleEchoGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    let _ = SetConsoleMode(self.handle, self.orig_mode);
+                }
+            }
+        }
+    }
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut orig_mode: u32 = 0;
+    let is_console = !handle.is_null()
+        && handle != INVALID_HANDLE_VALUE
+        && unsafe { GetConsoleMode(handle, &mut orig_mode) } != 0;
+
+    let mut guard = ConsoleEchoGuard {
+        handle,
+        orig_mode,
+        active: false,
+    };
+
+    if is_console {
+        eprint!("{}", prompt);
+        let _ = io::stderr().flush();
+        if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } != 0 {
+            guard.active = true;
+        }
+    }
+
+    let mut input = String::new();
+    let read_res = io::stdin().read_line(&mut input);
+    drop(guard);
+    if is_console {
+        eprintln!();
+    }
+
+    let n = read_res.map_err(|e| format!("读取密码失败: {}", e))?;
+    if n == 0 {
+        return Err("已取消输入密码".to_string());
+    }
+    Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
 fn local_auth_lock_path() -> Option<PathBuf> {
     env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
         .ok()
         .map(|h| PathBuf::from(h).join(".ppnet").join(".auth_lock"))
 }
@@ -792,6 +862,8 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let owner_gid = extract_flag_value(args, "--owner-gid")?
         .map(|s| s.parse::<u32>().map_err(|_| format!("无效 --owner-gid: {}", s)))
         .transpose()?;
+    let as_service = has_flag(args, "--service");
+    let log_path = extract_flag_value(args, "--log")?.map(PathBuf::from);
 
     daemon::run_daemon(DaemonOptions {
         socket_path,
@@ -799,5 +871,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
         default_config_path,
         owner_uid,
         owner_gid,
+        as_service,
+        log_path,
     })
 }

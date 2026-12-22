@@ -3,6 +3,7 @@ use crate::state::{json_escape, parse_json};
 use std::env;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -191,8 +192,9 @@ fn extract_kv_usize(text: &str, prefix: &str) -> Option<usize> {
 
 fn home_dir() -> Result<PathBuf, String> {
     env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
         .map(PathBuf::from)
-        .map_err(|_| "无法获取 HOME 环境变量".to_string())
+        .map_err(|_| "无法获取 HOME/USERPROFILE 环境变量".to_string())
 }
 
 pub fn default_extension_dir() -> Result<PathBuf, String> {
@@ -200,17 +202,29 @@ pub fn default_extension_dir() -> Result<PathBuf, String> {
 }
 
 fn wrapper_script_path() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join(".ppnet").join("ppnet-native-host.sh"))
+    #[cfg(windows)]
+    {
+        Ok(home_dir()?.join(".ppnet").join("ppnet-native-host.cmd"))
+    }
+    #[cfg(unix)]
+    {
+        Ok(home_dir()?.join(".ppnet").join("ppnet-native-host.sh"))
+    }
 }
 
 fn resolve_ppnet_bin_path() -> PathBuf {
+    #[cfg(windows)]
+    let installed = PathBuf::from(r"C:\Program Files\ppnet\ppnet.exe");
+    #[cfg(unix)]
     let installed = PathBuf::from("/usr/local/bin/ppnet");
+
     if installed.exists() {
         return installed;
     }
     env::current_exe().unwrap_or(installed)
 }
 
+#[cfg(unix)]
 fn browser_native_host_dirs(home: &Path) -> Vec<(&'static str, PathBuf, bool)> {
     // (browser_name, NativeMessagingHosts dir, always_create_if_missing)
     #[cfg(target_os = "macos")]
@@ -327,18 +341,30 @@ pub fn install_extension(ext_dir_override: Option<PathBuf>, ext_id_override: Opt
             .map_err(|e| format!("创建目录 {} 失败: {}", parent.display(), e))?;
     }
     let ppnet_bin = resolve_ppnet_bin_path();
-    let script = format!(
-        "#!/bin/sh\nexec \"{}\" native-host \"$@\"\n",
-        ppnet_bin.to_string_lossy()
-    );
-    fs::write(&wrapper, script)
-        .map_err(|e| format!("写入 native-host 启动脚本 {} 失败: {}", wrapper.display(), e))?;
-    let mut perms = fs::metadata(&wrapper)
-        .map_err(|e| format!("读取脚本权限失败: {}", e))?
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&wrapper, perms)
-        .map_err(|e| format!("设置脚本可执行权限失败: {}", e))?;
+    #[cfg(unix)]
+    {
+        let script = format!(
+            "#!/bin/sh\nexec \"{}\" native-host \"$@\"\n",
+            ppnet_bin.to_string_lossy()
+        );
+        fs::write(&wrapper, script)
+            .map_err(|e| format!("写入 native-host 启动脚本 {} 失败: {}", wrapper.display(), e))?;
+        let mut perms = fs::metadata(&wrapper)
+            .map_err(|e| format!("读取脚本权限失败: {}", e))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms)
+            .map_err(|e| format!("设置脚本可执行权限失败: {}", e))?;
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "@echo off\r\n\"{}\" native-host %*\r\n",
+            ppnet_bin.to_string_lossy()
+        );
+        fs::write(&wrapper, script)
+            .map_err(|e| format!("写入 native-host 启动脚本 {} 失败: {}", wrapper.display(), e))?;
+    }
 
     // 3. Register Native Messaging Host manifest for Chrome & detected Chromium browsers
     let host_manifest = format!(
@@ -348,24 +374,77 @@ pub fn install_extension(ext_dir_override: Option<PathBuf>, ext_id_override: Opt
         json_escape(&ext_id)
     );
 
-    let mut installed_browsers = Vec::new();
-    for (name, nm_dir, always_create) in browser_native_host_dirs(&home) {
-        let parent_exists = nm_dir.parent().map(|p| p.exists()).unwrap_or(false);
-        if !always_create && !parent_exists {
-            continue;
+    let mut installed_browsers: Vec<(&str, String)> = Vec::new();
+    #[cfg(unix)]
+    {
+        for (name, nm_dir, always_create) in browser_native_host_dirs(&home) {
+            let parent_exists = nm_dir.parent().map(|p| p.exists()).unwrap_or(false);
+            if !always_create && !parent_exists {
+                continue;
+            }
+            fs::create_dir_all(&nm_dir)
+                .map_err(|e| format!("创建 {} NativeMessagingHosts 目录失败: {}", name, e))?;
+            let manifest_path = nm_dir.join(format!("{}.json", NATIVE_HOST_NAME));
+            fs::write(&manifest_path, &host_manifest)
+                .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
+            installed_browsers.push((name, manifest_path.display().to_string()));
         }
-        fs::create_dir_all(&nm_dir)
-            .map_err(|e| format!("创建 {} NativeMessagingHosts 目录失败: {}", name, e))?;
-        let manifest_path = nm_dir.join(format!("{}.json", NATIVE_HOST_NAME));
+    }
+    #[cfg(windows)]
+    {
+        let manifest_path = home
+            .join(".ppnet")
+            .join(format!("{}.json", NATIVE_HOST_NAME));
         fs::write(&manifest_path, &host_manifest)
             .map_err(|e| format!("写入 {} 失败: {}", manifest_path.display(), e))?;
-        installed_browsers.push((name, manifest_path));
+        let reg_keys = [
+            (
+                "Google Chrome",
+                format!(
+                    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+            (
+                "Microsoft Edge",
+                format!(
+                    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+            (
+                "Brave Browser",
+                format!(
+                    r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+        ];
+        for (name, key) in &reg_keys {
+            let status = std::process::Command::new("reg.exe")
+                .args([
+                    "add",
+                    key,
+                    "/ve",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &manifest_path.to_string_lossy(),
+                    "/f",
+                ])
+                .output();
+            if let Ok(o) = status {
+                if o.status.success() {
+                    installed_browsers.push((name, key.clone()));
+                }
+            }
+        }
     }
 
     println!("已导出 Chrome 扩展文件至: {}", ext_dir.display());
     println!("已注册 Native Messaging Host (扩展 ID: {}):", ext_id);
-    for (name, path) in &installed_browsers {
-        println!("  - {}: {}", name, path.display());
+    for (name, loc) in &installed_browsers {
+        println!("  - {}: {}", name, loc);
     }
     println!();
     println!("接下来在 Chrome 中加载扩展（仅需操作一次）：");
@@ -382,13 +461,59 @@ pub fn uninstall_extension() -> Result<(), String> {
     let home = home_dir()?;
     let mut removed = 0usize;
 
-    for (name, nm_dir, _) in browser_native_host_dirs(&home) {
-        let manifest_path = nm_dir.join(format!("{}.json", NATIVE_HOST_NAME));
+    #[cfg(unix)]
+    {
+        for (name, nm_dir, _) in browser_native_host_dirs(&home) {
+            let manifest_path = nm_dir.join(format!("{}.json", NATIVE_HOST_NAME));
+            if manifest_path.exists() {
+                fs::remove_file(&manifest_path)
+                    .map_err(|e| format!("移除 {} 配置失败: {}", manifest_path.display(), e))?;
+                println!("已移除 {} Native Messaging 注册: {}", name, manifest_path.display());
+                removed += 1;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let reg_keys = [
+            (
+                "Google Chrome",
+                format!(
+                    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+            (
+                "Microsoft Edge",
+                format!(
+                    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+            (
+                "Brave Browser",
+                format!(
+                    r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+        ];
+        for (name, key) in &reg_keys {
+            if let Ok(o) = std::process::Command::new("reg.exe")
+                .args(["delete", key, "/f"])
+                .output()
+            {
+                if o.status.success() {
+                    println!("已移除 {} Native Messaging 注册: {}", name, key);
+                    removed += 1;
+                }
+            }
+        }
+        let manifest_path = home
+            .join(".ppnet")
+            .join(format!("{}.json", NATIVE_HOST_NAME));
         if manifest_path.exists() {
-            fs::remove_file(&manifest_path)
-                .map_err(|e| format!("移除 {} 配置失败: {}", manifest_path.display(), e))?;
-            println!("已移除 {} Native Messaging 注册: {}", name, manifest_path.display());
-            removed += 1;
+            let _ = fs::remove_file(&manifest_path);
         }
     }
 
@@ -428,11 +553,52 @@ pub fn print_extension_status() -> Result<(), String> {
     println!("已注册的浏览器 Native Messaging Host:");
 
     let mut found = 0usize;
-    for (name, nm_dir, _) in browser_native_host_dirs(&home) {
-        let manifest_path = nm_dir.join(format!("{}.json", NATIVE_HOST_NAME));
-        if manifest_path.exists() {
-            println!("  - {}: {}", name, manifest_path.display());
-            found += 1;
+    #[cfg(unix)]
+    {
+        for (name, nm_dir, _) in browser_native_host_dirs(&home) {
+            let manifest_path = nm_dir.join(format!("{}.json", NATIVE_HOST_NAME));
+            if manifest_path.exists() {
+                println!("  - {}: {}", name, manifest_path.display());
+                found += 1;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = &home;
+        let reg_keys = [
+            (
+                "Google Chrome",
+                format!(
+                    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+            (
+                "Microsoft Edge",
+                format!(
+                    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+            (
+                "Brave Browser",
+                format!(
+                    r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{}",
+                    NATIVE_HOST_NAME
+                ),
+            ),
+        ];
+        for (name, key) in &reg_keys {
+            if let Ok(o) = std::process::Command::new("reg.exe")
+                .args(["query", key])
+                .output()
+            {
+                if o.status.success() {
+                    println!("  - {}: {}", name, key);
+                    found += 1;
+                }
+            }
         }
     }
     if found == 0 {

@@ -85,8 +85,40 @@ jobs:
           name: dist-linux
           path: dist/*.tar.gz
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Build Windows x86_64 release binary
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          cargo build --release --target x86_64-pc-windows-msvc
+          Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/ppnet.exe" `
+            -DestinationPath "dist/ppnet-${tag}-x86_64-pc-windows-msvc.zip" -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.zip
+
   publish:
-    needs: [build-macos, build-linux]
+    needs: [build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -101,7 +133,7 @@ jobs:
       - name: Generate combined checksums.txt
         run: |
           cd dist-all
-          sha256sum ppnet-*.tar.gz > checksums.txt
+          sha256sum ppnet-*.tar.gz ppnet-*.zip > checksums.txt
           ls -lh
           cat checksums.txt
 

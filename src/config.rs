@@ -883,12 +883,12 @@ fn parse_bool(val: &str, line_no: usize, key: &str) -> Result<bool, String> {
 }
 
 pub fn default_config_path() -> Result<PathBuf, String> {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         if !home.is_empty() {
             return Ok(PathBuf::from(home).join(".ppnet").join("config.yml"));
         }
     }
-    Err("无法确定当前用户 HOME 目录，请通过 --config 指定配置文件路径".to_string())
+    Err("无法确定当前用户 HOME/USERPROFILE 目录，请通过 --config 指定配置文件路径".to_string())
 }
 
 pub fn default_config_template() -> &'static str {

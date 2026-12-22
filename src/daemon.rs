@@ -5,11 +5,17 @@ use crate::ipc::{DaemonStatus, IpcRequest, IpcResponse};
 use crate::platform;
 use crate::state::{current_unix_secs, AuthLockState, DnsBackup, PersistedState};
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::io::ErrorKind;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,25 +23,31 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const SIGINT: i32 = 2;
+#[cfg(unix)]
 const SIGTERM: i32 = 15;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn geteuid() -> u32;
     fn chown(path: *const std::ffi::c_char, owner: u32, group: u32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
+#[cfg(unix)]
 pub fn current_euid() -> u32 {
     unsafe { geteuid() }
 }
 
+#[cfg(unix)]
 pub fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
     let cpath = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|_| format!("路径包含非法空字节: {}", path.display()))?;
@@ -52,12 +64,15 @@ pub fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub struct DaemonOptions {
     pub socket_path: PathBuf,
     pub state_path: PathBuf,
     pub default_config_path: Option<PathBuf>,
     pub owner_uid: Option<u32>,
     pub owner_gid: Option<u32>,
+    pub as_service: bool,
+    pub log_path: Option<PathBuf>,
 }
 
 struct ActiveSession {
@@ -735,9 +750,10 @@ impl DaemonController {
     }
 }
 
+#[cfg(unix)]
 pub fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
     if current_euid() != 0 {
-        return Err("ppnet daemon 必须以 root 权限运行（通常由 macOS LaunchDaemon 启动）".to_string());
+        return Err("ppnet daemon 必须以 root 权限运行（通常由系统服务启动）".to_string());
     }
 
     unsafe {
@@ -801,6 +817,7 @@ pub fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn handle_ipc_client(mut stream: UnixStream, controller: &mut DaemonController) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -824,6 +841,303 @@ fn handle_ipc_client(mut stream: UnixStream, controller: &mut DaemonController) 
     let payload = response.to_json_line();
     let _ = stream.write_all(payload.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(windows)]
+mod win_daemon {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FlushFileBuffers, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Services::{
+        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    };
+
+    const SDDL_REVISION_1: u32 = 1;
+
+    static SERVICE_OPTS: OnceLock<Mutex<Option<DaemonOptions>>> = OnceLock::new();
+    static SERVICE_PIPE_NAME: OnceLock<PathBuf> = OnceLock::new();
+    static SERVICE_STATUS_HANDLE_CELL: OnceLock<Mutex<usize>> = OnceLock::new();
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn redirect_stderr_to_log(log_path: &Path) {
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path) {
+            let raw = file.into_raw_handle();
+            unsafe {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, raw as HANDLE);
+            }
+        }
+    }
+
+    fn report_service_status(state: u32, controls_accepted: u32) {
+        let Some(lock) = SERVICE_STATUS_HANDLE_CELL.get() else {
+            return;
+        };
+        let Ok(guard) = lock.lock() else {
+            return;
+        };
+        let handle = *guard as SERVICE_STATUS_HANDLE;
+        if handle.is_null() {
+            return;
+        }
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls_accepted,
+            dwWin32ExitCode: 0,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: 3000,
+        };
+        unsafe {
+            let _ = SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut std::ffi::c_void,
+        _context: *mut std::ffi::c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                report_service_status(SERVICE_STOP_PENDING, 0);
+                SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                if let Some(pipe_path) = SERVICE_PIPE_NAME.get() {
+                    let _ = OpenOptions::new().read(true).write(true).open(pipe_path);
+                }
+                0
+            }
+            SERVICE_CONTROL_INTERROGATE => 0,
+            _ => 0,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let svc_name = to_wide_null(crate::win_install::SERVICE_NAME);
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(
+                svc_name.as_ptr(),
+                Some(service_ctrl_handler),
+                null_mut(),
+            )
+        };
+        if !handle.is_null() {
+            let cell = SERVICE_STATUS_HANDLE_CELL.get_or_init(|| Mutex::new(0));
+            if let Ok(mut g) = cell.lock() {
+                *g = handle as usize;
+            }
+        }
+        report_service_status(SERVICE_START_PENDING, 0);
+
+        let opts = SERVICE_OPTS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|mut g| g.take());
+
+        if let Some(opts) = opts {
+            report_service_status(
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            );
+            let _ = run_pipe_loop(opts);
+        }
+
+        report_service_status(SERVICE_STOPPED, 0);
+    }
+
+    pub fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
+        if !crate::win_install::is_admin() {
+            return Err("ppnet daemon 必须以管理员或 SYSTEM 权限运行".to_string());
+        }
+        if let Some(ref log_path) = opts.log_path {
+            redirect_stderr_to_log(log_path);
+        }
+        let _ = SERVICE_PIPE_NAME.set(opts.socket_path.clone());
+
+        if opts.as_service {
+            let cell = SERVICE_OPTS.get_or_init(|| Mutex::new(None));
+            if let Ok(mut g) = cell.lock() {
+                *g = Some(opts);
+            }
+            let mut svc_name = to_wide_null(crate::win_install::SERVICE_NAME);
+            let table = [
+                SERVICE_TABLE_ENTRYW {
+                    lpServiceName: svc_name.as_mut_ptr(),
+                    lpServiceProc: Some(service_main),
+                },
+                SERVICE_TABLE_ENTRYW {
+                    lpServiceName: null_mut(),
+                    lpServiceProc: None,
+                },
+            ];
+            let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+            if ok == 0 {
+                return Err(format!(
+                    "StartServiceCtrlDispatcherW 失败 (错误码 {})",
+                    unsafe { GetLastError() }
+                ));
+            }
+            Ok(())
+        } else {
+            run_pipe_loop(opts)
+        }
+    }
+
+    fn create_pipe_instance(pipe_name_w: &[u16]) -> Result<HANDLE, String> {
+        // SYSTEM: full, Administrators: full, Authenticated Users: read/write
+        let sddl = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "构造 Named Pipe 安全描述符失败 (错误码 {})",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+
+        let handle = unsafe {
+            CreateNamedPipeW(
+                pipe_name_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                &mut sa,
+            )
+        };
+        unsafe {
+            LocalFree(sd);
+        }
+
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(format!(
+                "创建 Named Pipe 失败 (错误码 {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(handle)
+    }
+
+    fn run_pipe_loop(opts: DaemonOptions) -> Result<(), String> {
+        let pipe_name = opts.socket_path.to_string_lossy().to_string();
+        let pipe_name_w = to_wide_null(&pipe_name);
+        let mut controller = DaemonController::new(opts);
+        controller.recover_stale_state_on_startup();
+
+        eprintln!(
+            "[ppnet] Windows 常驻守护进程已启动 (pid={}, pipe={})",
+            std::process::id(),
+            pipe_name
+        );
+
+        while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            let handle = match create_pipe_instance(&pipe_name_w) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("[ppnet] WARN {}", e);
+                    thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+            };
+
+            let connected = unsafe { ConnectNamedPipe(handle, null_mut()) };
+            let ok = connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if !ok || SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                unsafe {
+                    let _ = DisconnectNamedPipe(handle);
+                    CloseHandle(handle);
+                }
+                continue;
+            }
+
+            let mut file = unsafe { File::from_raw_handle(handle as *mut _) };
+            let mut line = String::new();
+            let read_res = {
+                let mut reader = BufReader::new(&file);
+                reader.read_line(&mut line)
+            };
+
+            match read_res {
+                Ok(0) => {}
+                Ok(_) => {
+                    let response = match IpcRequest::from_json(line.trim()) {
+                        Ok(req) => controller.handle_request(req),
+                        Err(e) => IpcResponse::err(e),
+                    };
+                    let payload = response.to_json_line();
+                    let _ = file.write_all(payload.as_bytes());
+                    let _ = file.flush();
+                }
+                Err(e) => {
+                    let response = IpcResponse::err(format!("读取 IPC 请求失败: {}", e));
+                    let _ = file.write_all(response.to_json_line().as_bytes());
+                    let _ = file.flush();
+                }
+            }
+
+            let raw = file.into_raw_handle() as HANDLE;
+            unsafe {
+                let _ = FlushFileBuffers(raw);
+                let _ = DisconnectNamedPipe(raw);
+                CloseHandle(raw);
+            }
+        }
+
+        controller.shutdown();
+        eprintln!("[ppnet] Windows 守护进程已退出。");
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn run_daemon(opts: DaemonOptions) -> Result<(), String> {
+    win_daemon::run_daemon(opts)
 }
 
 fn pre_resolve_domains(domains: &[String], upstreams: &[IpAddr]) -> Vec<IpAddr> {

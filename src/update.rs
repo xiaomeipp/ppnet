@@ -1,9 +1,11 @@
 use crate::config::Config;
+#[cfg(unix)]
 use crate::daemon::current_euid;
 use crate::ipc::{self, IpcRequest};
 use crate::platform::{self, DEFAULT_SOCKET_PATH};
 use crate::state::parse_json;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,8 +73,13 @@ pub fn apply_mirror(mirror: &str, url: &str) -> String {
 }
 
 pub fn run_update(mut opts: UpdateOptions) -> Result<(), String> {
+    #[cfg(unix)]
     if current_euid() != 0 {
         return Err("更新系统常驻服务需要 root 权限，请运行: sudo ppnet update".to_string());
+    }
+    #[cfg(windows)]
+    if !crate::win_install::is_admin() {
+        return Err("更新 Windows 常驻服务需要管理员权限，请以管理员身份运行终端后再执行 `ppnet update`".to_string());
     }
 
     let target_user = resolve_update_user(opts.user.as_deref())?;
@@ -91,7 +98,12 @@ pub fn run_update(mut opts: UpdateOptions) -> Result<(), String> {
     let mut was_active = false;
     let mut prev_config_path: Option<String> = None;
 
-    if sock.exists() {
+    #[cfg(unix)]
+    let can_query_daemon = sock.exists();
+    #[cfg(windows)]
+    let can_query_daemon = true;
+
+    if can_query_daemon {
         if let Ok(st_resp) = ipc::send_request(sock, &IpcRequest::Status) {
             if let Some(st) = st_resp.status {
                 if st.active {
@@ -345,7 +357,12 @@ fn resolve_via_github_api(
         .ok_or_else(|| "GitHub Release 缺少 tag_name".to_string())?
         .to_string();
 
-    let archive_name = format!("ppnet-{}-{}.tar.gz", tag_name, target_triple);
+    let archive_ext = if target_triple.contains("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let archive_name = format!("ppnet-{}-{}.{}", tag_name, target_triple, archive_ext);
     let assets = obj
         .get("assets")
         .and_then(|v| v.as_array())
@@ -432,25 +449,55 @@ fn download_verify_and_install(
     fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("创建解压目录失败: {}", e))?;
 
-    let tar_out = Command::new("tar")
-        .args([
-            "-xzf",
-            archive_path.to_str().unwrap_or(""),
-            "-C",
-            extract_dir.to_str().unwrap_or(""),
-        ])
-        .output()
-        .map_err(|e| format!("执行 tar 解压失败: {}", e))?;
-    if !tar_out.status.success() {
-        return Err(format!(
-            "解压 {} 失败: {}",
-            release.archive_name,
-            String::from_utf8_lossy(&tar_out.stderr).trim()
-        ));
+    #[cfg(unix)]
+    {
+        let tar_out = Command::new("tar")
+            .args([
+                "-xzf",
+                archive_path.to_str().unwrap_or(""),
+                "-C",
+                extract_dir.to_str().unwrap_or(""),
+            ])
+            .output()
+            .map_err(|e| format!("执行 tar 解压失败: {}", e))?;
+        if !tar_out.status.success() {
+            return Err(format!(
+                "解压 {} 失败: {}",
+                release.archive_name,
+                String::from_utf8_lossy(&tar_out.stderr).trim()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let ps_cmd = format!(
+            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            archive_path.to_string_lossy().replace('\'', "''"),
+            extract_dir.to_string_lossy().replace('\'', "''")
+        );
+        let ps_out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_cmd,
+            ])
+            .output()
+            .map_err(|e| format!("执行 PowerShell 解压失败: {}", e))?;
+        if !ps_out.status.success() {
+            return Err(format!(
+                "解压 {} 失败: {}",
+                release.archive_name,
+                String::from_utf8_lossy(&ps_out.stderr).trim()
+            ));
+        }
     }
 
     let new_bin = find_ppnet_binary(&extract_dir)
         .ok_or_else(|| format!("压缩包 {} 中未找到 ppnet 可执行文件", release.archive_name))?;
+    #[cfg(unix)]
     fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("设置新版可执行权限失败: {}", e))?;
 
@@ -596,7 +643,12 @@ pub fn parse_release_from_checksums(
     target_triple: &str,
     expected_version: Option<&str>,
 ) -> Option<(String, String, String)> {
-    let suffix = format!("-{}.tar.gz", target_triple);
+    let ext = if target_triple.contains("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let suffix = format!("-{}.{}", target_triple, ext);
     let expected_tag = expected_version.map(normalize_tag);
 
     for line in content.lines() {
@@ -625,7 +677,8 @@ pub fn parse_release_from_checksums(
 }
 
 fn find_ppnet_binary(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join("ppnet");
+    let bin_name = if cfg!(windows) { "ppnet.exe" } else { "ppnet" };
+    let direct = dir.join(bin_name);
     if direct.is_file() {
         return Some(direct);
     }
@@ -633,7 +686,7 @@ fn find_ppnet_binary(dir: &Path) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() {
-                let nested = p.join("ppnet");
+                let nested = p.join(bin_name);
                 if nested.is_file() {
                     return Some(nested);
                 }
@@ -655,6 +708,22 @@ fn compute_sha256(path: &Path) -> Result<String, String> {
         .arg(path.to_str().unwrap_or(""))
         .output()
         .map_err(|e| format!("执行 sha256sum 失败: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &format!(
+                "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLowerInvariant()",
+                path.to_string_lossy().replace('\'', "''")
+            ),
+        ])
+        .output()
+        .map_err(|e| format!("执行 PowerShell SHA256 校验失败: {}", e))?;
 
     if !out.status.success() {
         return Err(format!(
@@ -689,6 +758,8 @@ fn current_target_triple() -> Result<&'static str, String> {
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
+        ("windows", "aarch64") => Ok("aarch64-pc-windows-msvc"),
         (os, arch) => Err(format!("不支持的操作系统/架构: {}/{}", os, arch)),
     }
 }
@@ -704,7 +775,13 @@ fn resolve_update_user(explicit: Option<&str>) -> Result<String, String> {
             return Ok(sudo_u.trim().to_string());
         }
     }
-    Err("请使用 `sudo ppnet update` 或通过 `--user <用户名>` 指定目标用户".to_string())
+    #[cfg(windows)]
+    if let Ok(win_u) = std::env::var("USERNAME") {
+        if !win_u.trim().is_empty() {
+            return Ok(win_u.trim().to_string());
+        }
+    }
+    Err("请使用管理员/sudo 权限运行或通过 `--user <用户名>` 指定目标用户".to_string())
 }
 
 fn resolve_user_config_path(username: &str) -> PathBuf {

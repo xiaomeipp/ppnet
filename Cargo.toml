@@ -1,6 +1,6 @@
 [package]
 name = "ppnet"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 description = "System-resident macOS & Linux domain whitelist network firewall (PF/nftables/iptables + local DNS proxy)"
 
@@ -13,3 +13,19 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }

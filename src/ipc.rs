@@ -1,5 +1,6 @@
 use crate::state::{json_escape, parse_json, JsonValue};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -353,6 +354,7 @@ impl IpcResponse {
     }
 }
 
+#[cfg(unix)]
 pub fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
     let mut stream = UnixStream::connect(socket_path).map_err(|e| {
         format!(
@@ -363,6 +365,57 @@ pub fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse,
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let payload = req.to_json_line();
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("发送 IPC 请求失败: {}", e))?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("读取守护进程响应失败: {}", e))?;
+    if line.trim().is_empty() {
+        return Err("守护进程意外关闭了连接".to_string());
+    }
+    IpcResponse::from_json(&line)
+}
+
+#[cfg(windows)]
+pub fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
+    use std::fs::OpenOptions;
+    use std::thread;
+
+    let mut last_err = None;
+    let mut pipe = None;
+    for _ in 0..25 {
+        match OpenOptions::new().read(true).write(true).open(socket_path) {
+            Ok(f) => {
+                pipe = Some(f);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // ERROR_PIPE_BUSY: wait briefly for server to re-create pipe instance
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let mut stream = pipe.ok_or_else(|| {
+        format!(
+            "无法连接 ppnet 常驻服务 ({}): {}\n提示: 请以管理员身份运行 `ppnet install` 安装并启动 Windows 服务",
+            socket_path.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "pipe unavailable".to_string())
+        )
+    })?;
 
     let payload = req.to_json_line();
     stream

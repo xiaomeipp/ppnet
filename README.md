@@ -1,6 +1,6 @@
 # ppnet
 
-macOS & Linux 常驻系统级网址白名单防火墙。
+macOS / Linux / Windows 常驻系统级网址白名单防火墙。
 
 开启 `ppnet on` 后，系统会严格依据 `~/.ppnet/config.yml` 中的白名单，**仅允许白名单内的网址 / 域名 / IP 联网访问，其余所有外网连接一概拦截**；执行 `ppnet off` 后立即恢复正常联网。
 
@@ -8,6 +8,7 @@ macOS & Linux 常驻系统级网址白名单防火墙。
 
 - **macOS**（Apple Silicon `arm64` & Intel `x86_64`）：PF 内核防火墙 + `LaunchDaemon` + `networksetup`/`mDNSResponder`
 - **Linux**（`x86_64` & `aarch64` 静态 musl 二进制，通用兼容 **Ubuntu 20.04 / NOI Linux 2.0 / 22.04 / 24.04+** 等发行版）：`nftables` 优先 + `iptables`/`ip6tables` 自动回退 + `systemd` + `systemd-resolved`/`/etc/resolv.conf` 自动适配
+- **Windows**（Windows 10 / 11 `x86_64`）：WFP（Windows Filtering Platform）动态内核防火墙 + Windows Service（`SYSTEM` 权限常驻）+ Named Pipe（`\\.\pipe\ppnet`）+ PowerShell DNS 接管
 
 ## 工作原理
 
@@ -35,9 +36,17 @@ macOS & Linux 常驻系统级网址白名单防火墙。
   ```bash
   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo PPNET_MIRROR=https://ghfast.top sh
   ```
-- **可直连 GitHub 的机器**：
+- **可直连 GitHub 的机器（macOS / Linux）**：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.sh | sudo sh
+  ```
+- **Windows 10 / 11（以管理员身份打开 PowerShell）**：
+  ```powershell
+  # 国内无代理（走镜像）：
+  $env:PPNET_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.ps1 | iex
+
+  # 可直连 GitHub：
+  irm https://raw.githubusercontent.com/xiaomeipp/ppnet/main/install.ps1 | iex
   ```
 
 ### 方式 B：从源码编译安装
